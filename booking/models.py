@@ -18,12 +18,18 @@ class Customer(models.Model):
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='customers')
     phone = models.CharField(max_length=20, unique=True, null=True, blank=True, verbose_name="手機號碼")
     line_uid = models.CharField(max_length=100, unique=True, null=True, blank=True, verbose_name="LINE UID")
+    line_display_name = models.CharField(max_length=100, null=True, blank=True, verbose_name="LINE 顯示名稱/暱稱")
     name = models.CharField(max_length=50, verbose_name="姓名")
     email = models.EmailField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):
-        return f"{self.name} ({self.phone})"
+        display_name_str = (
+            f" [LINE: {self.line_display_name}]"
+            if self.line_display_name
+            else ""
+        )
+        return f"{self.name}{display_name_str} ({self.phone or '無電話'})"
 
 class Provider(models.Model):
     """服務人員 (美業師) 模型"""

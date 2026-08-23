@@ -42,6 +42,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
     
     # 💡 1. 配合你的 Model，改收 line_uid
     line_uid = serializers.CharField(write_only=True)
+    line_display_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
     customer_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
     customer_phone = serializers.CharField(write_only=True, required=False, allow_blank=True)
     customer_email = serializers.EmailField(write_only=True, required=False, allow_blank=True)
@@ -62,7 +63,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         model = Appointment
         fields = [
             'id', 'provider_id', 'service_ids', 'addon_ids', 
-            'line_uid', 'customer_name', 'customer_phone', 'customer_email',
+            'line_uid', 'line_display_name', 'customer_name', 'customer_phone', 'customer_email',
             'start_time', 'memo', 'status', 'final_price'
         ]
         read_only_fields = ['id', 'status', 'final_price']
@@ -81,6 +82,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
 
         # 2. 💡 升級版會員自動識別與智慧綁定邏輯 (Upsert)
         line_uid = data.get("line_uid")
+        line_display_name = data.get("line_display_name", "").strip() or None
         name = data.get("customer_name", "").strip() or "LINE 貴賓"
         phone = data.get("customer_phone", "").strip() or None
         email = data.get("customer_email", "").strip() or None
@@ -103,8 +105,10 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
                 customer.line_uid = line_uid
 
         if customer:
-            # 找到會員，更新為本次填寫的最新資料（包含更正名字、電話、信箱）
+            # 找到會員，更新為本次填寫的最新資料（包含更正名字、電話、信箱、LINE 暱稱）
             customer.name = name
+            if line_display_name:
+                customer.line_display_name = line_display_name
             if phone:
                 customer.phone = phone
             if email:
@@ -115,6 +119,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
             customer = Customer.objects.create(
                 shop=shop,
                 line_uid=line_uid,
+                line_display_name=line_display_name,
                 name=name,
                 phone=phone,
                 email=email,
@@ -168,6 +173,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         data.pop('provider_id')
         data.pop('service_ids')
         data.pop('line_uid', None)
+        data.pop('line_display_name', None)
         data.pop('customer_name', None)
         data.pop('customer_phone', None)
         data.pop('customer_email', None)
@@ -192,7 +198,7 @@ class AdminCalendarCustomerSerializer(serializers.ModelSerializer):
     """管理端專用：客人基本資料"""
     class Meta:
         model = Customer
-        fields = ['id', 'name', 'phone']
+        fields = ['id', 'name', 'line_display_name', 'phone']
 
 class AdminCalendarServiceItemSerializer(serializers.ModelSerializer):
     """管理端專用：服務項目摘要"""
@@ -297,7 +303,8 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
     # 💡 1. 補齊：嵌套 customer 物件 (包含 id, name, phone)，讓 Modal 能顯示顧客電話
     customer = AdminCalendarCustomerSerializer(read_only=True)
     customer_name = serializers.CharField(source='customer.name', read_only=True)
-    
+    line_display_name = serializers.CharField(source='customer.line_display_name', read_only=True, default='')
+
     # 💡 2. 補齊：擔當美甲師名稱
     provider_name = serializers.CharField(source='provider.name', read_only=True)
 
@@ -321,6 +328,7 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             'id', 
             'customer',        # 包含 name, phone 的顧客物件
             'customer_name',   # 平鋪版顧客姓名 (備用相容)
+            'line_display_name', # LINE 暱稱
             'provider_name',   # 擔當美甲師名稱
             'services',        # 多選主服務陣列 (含 price, duration_minutes)
             'service_ids',     # 寫入用：服務 ID 陣列
