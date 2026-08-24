@@ -108,6 +108,67 @@ class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 Mo
         available_slots = provider.get_available_slots(target_date, service_items, addon_items)
         
         return Response(available_slots)
+    @action(detail=True, methods=['get'], url_path='month_availability')
+    def month_availability(self, request, pk=None):
+        """URL 範例: GET
+
+        /api/providers/{id}/month_availability/?year=2026&month=8&service_ids[]=1&service_ids[]=2&addon_ids[]=3
+        查詢整月每日空檔狀態 (AVAILABLE / FULL / OFF / PAST)
+        """
+        provider = self.get_object()
+        year = request.query_params.get('year')
+        month = request.query_params.get('month')
+
+        # 抓取多選主服務 ID 與加購項 ID
+        raw_service_ids = request.query_params.getlist(
+            'service_ids[]'
+        ) or request.query_params.getlist('service_ids')
+        if not raw_service_ids and request.query_params.get('service_id'):
+            raw_service_ids = [request.query_params.get('service_id')]
+
+        raw_addon_ids = request.query_params.getlist(
+            'addon_ids[]'
+        ) or request.query_params.getlist('addon_ids')
+
+        # 1. 參數檢查
+        if not year or not month or not raw_service_ids:
+            return Response(
+                {'error': '請提供 year, month 與 service_ids 參數'}, status=400
+            )
+
+        try:
+            year = int(year)
+            month = int(month)
+            if not (1 <= month <= 12):
+                raise ValueError
+        except ValueError:
+            return Response({'error': '年份或月份格式錯誤'}, status=400)
+
+        # 2. 轉換服務 ID
+        try:
+            service_ids = [int(x) for x in raw_service_ids if str(x).isdigit()]
+            addon_ids = [int(x) for x in raw_addon_ids if str(x).isdigit()]
+        except ValueError:
+            return Response({'error': '服務項目 ID 必須為數字'}, status=400)
+
+        # 3. 撈取服務品項物件
+        service_items = list(
+            ServiceItem.objects.filter(id__in=service_ids, is_addon=False)
+        )
+        if not service_items:
+            return Response({'error': '找不到指定的主服務項目'}, status=400)
+
+        addon_items = []
+        if addon_ids:
+            addon_items = list(
+                ServiceItem.objects.filter(id__in=addon_ids, is_addon=True)
+            )
+
+        # 4. 呼叫 Model 方法取得整月狀態
+        data = provider.get_month_availability(
+            year, month, service_items, addon_items
+        )
+        return Response(data)
 
 class ProviderShiftViewSet(viewsets.ModelViewSet):
     queryset = ProviderShift.objects.all()
