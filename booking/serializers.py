@@ -314,7 +314,7 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
 
     # 💡 4. 多對多主服務：接收前端 Modal 傳入的 ID 陣列 (例如 service_ids: [1, 2])
     service_ids = serializers.PrimaryKeyRelatedField(
-        queryset=ServiceItem.objects.all(),
+        queryset=ServiceItem.objects.filter(is_addon=False),
         many=True,
         write_only=True,
         required=False,
@@ -341,33 +341,53 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
         ]
 
     def update(self, instance, validated_data):
-        # 抽出多對多 services 與一對一 record 的資料
         services_data = validated_data.pop('services', None)
         record_data = validated_data.pop('record', None)
 
-        # 1. 更新 Appointment 本身的基本欄位 (包含 status, start_time, final_price)
-        instance.status = validated_data.get('status', instance.status)
-        instance.start_time = validated_data.get('start_time', instance.start_time)
-        instance.end_time = validated_data.get('end_time', instance.end_time)
-        instance.memo = validated_data.get('memo', instance.memo)
-        instance.final_price = validated_data.get('final_price', instance.final_price)
+        # 1. 更新基本欄位
+        instance.status = validated_data.get(
+            'status',
+            instance.status
+        )
+
+        instance.start_time = validated_data.get(
+            'start_time',
+            instance.start_time
+        )
+
+        instance.memo = validated_data.get(
+            'memo',
+            instance.memo
+        )
+
+        instance.final_price = validated_data.get(
+            'final_price',
+            instance.final_price
+        )
+
         instance.save()
 
-        # 2. 更新多對多主服務項目 (ManyToManyField)
+        # 2. 如果有修改主服務
         if services_data is not None:
-            instance.services.set(services_data)  # 用 .set() 覆蓋全新的服務項目組合
+            instance.services.set(services_data)
 
-        # 3. 處理一對一 ServiceRecord 的生命週期
+        # 3. 重新計算 end_time
+        instance.sync_end_time()
+
+        # 4. 處理施作紀錄
         if record_data is not None:
-            materials_note = record_data.get('materials_note', '')
-            image_url = record_data.get('image_url', '')
-
             ServiceRecord.objects.update_or_create(
                 appointment=instance,
                 defaults={
                     'shop': instance.shop,
-                    'materials_note': materials_note,
-                    'image_url': image_url
+                    'materials_note': record_data.get(
+                        'materials_note',
+                        ''
+                    ),
+                    'image_url': record_data.get(
+                        'image_url',
+                        ''
+                    )
                 }
             )
 
