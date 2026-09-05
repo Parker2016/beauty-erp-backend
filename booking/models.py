@@ -62,10 +62,10 @@ class Provider(models.Model):
         )
 
         occupied_appointments = self.appointments.filter(
-            start_time__gte=work_start_dt,
-            start_time__lt=work_end_dt
-        ).filter(
-            Q(status='PENDING') | Q(status='CONFIRMED')
+            start_time__lt=work_end_dt,
+            end_time__gt=work_start_dt
+        ).exclude(
+            status='CANCELLED'
         ).order_by('start_time')
 
         break_intervals = []
@@ -365,6 +365,27 @@ class Appointment(models.Model):
         time_str = self.start_time.strftime('%m/%d %H:%M') if self.start_time else ""
 
         return f"{customer_name} - {service_names} ({time_str})"
+
+    def calculate_end_time(self):
+        service_minutes = sum(
+            service.duration_minutes
+            for service in self.services.all()
+        )
+
+        addon_minutes = sum(
+            addon.duration_minutes
+            for addon in self.addons.all()
+        )
+
+        total_minutes = service_minutes + addon_minutes
+
+        return self.start_time + datetime.timedelta(
+            minutes=total_minutes
+        )
+
+    def sync_end_time(self):
+        self.end_time = self.calculate_end_time()
+        self.save(update_fields=['end_time'])
 
 class ServiceRecord(models.Model):
     """施作紀錄與材料追蹤"""
