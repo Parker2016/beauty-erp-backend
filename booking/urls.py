@@ -1,9 +1,15 @@
 from django.urls import path, include
-from rest_framework.routers import DefaultRouter
+from rest_framework.routers import APIRootView, DefaultRouter
+from accounts.permissions import IsShopManager
 from .views import ProviderViewSet, ProviderShiftViewSet, AppointmentViewSet, MerchantAdminViewSet, AdminServiceItemViewSet, AdminAppointmentRecordViewSet, DesignPriceItemViewSet, AppointmentDesignQuoteViewSet
+
+class BookingAPIRootView(APIRootView):
+    permission_classes = (IsShopManager,)
+
 
 # 建立路由器
 router = DefaultRouter()
+router.APIRootView = BookingAPIRootView
 
 # 註冊我們的 ViewSet
 router.register(r'providers', ProviderViewSet, basename='provider')
@@ -21,6 +27,7 @@ urlpatterns = [
          AppointmentDesignQuoteViewSet.as_view({
              'get': 'retrieve',
              'put': 'save_quote',
+             'patch': 'save_quote',
              'post': 'save_quote'
          }), 
          name='appointment-quote'),

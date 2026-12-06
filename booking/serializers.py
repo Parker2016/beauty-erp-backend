@@ -1,7 +1,22 @@
+from typing import Callable
+
+from django.core.exceptions import ValidationError
 from rest_framework import serializers
-from django.utils import timezone
-import datetime
-from .models import Shop, Customer, Provider, ProviderShift, ServiceItem, Appointment, ServiceRecord, DesignPriceItem, AppointmentDesignQuote, AppointmentDesignItem
+from rest_framework.exceptions import NotFound
+
+from .availability import breaks_within_shift, parse_break_times
+from .models import (
+    Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
+    DesignPriceItem, Provider, ProviderShift, ServiceItem, ServiceRecord,
+)
+from .services import create_booking, update_booking, update_appointment_record
+
+
+def _write_appointment(write: Callable[..., Appointment], *args, **kwargs) -> Appointment:
+    try:
+        return write(*args, **kwargs)
+    except ValidationError as error:
+        raise serializers.ValidationError(error.message_dict) from error
 
 # ==========================================
 # GET 專用：讀取嵌套 (Read Nested)
@@ -68,132 +83,16 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'status', 'final_price']
 
-    def validate(self, data):
-        # 1. 驗證美甲師是否存在
-        try:
-            provider = Provider.objects.get(id=data["provider_id"])
-        except Provider.DoesNotExist:
-            raise serializers.ValidationError(
-                {"provider_id": "傳入的美甲師 ID 不存在。"}
-            )
-
-        shop = provider.shop
-        data["shop"] = shop
-
-        # 2. 💡 升級版會員自動識別與智慧綁定邏輯 (Upsert)
-        line_uid = data.get("line_uid")
-        line_display_name = data.get("line_display_name", "").strip() or None
-        name = data.get("customer_name", "").strip() or "LINE 貴賓"
-        phone = data.get("customer_phone", "").strip() or None
-        email = data.get("customer_email", "").strip() or None
-
-        if not line_uid:
-            raise serializers.ValidationError(
-                {"line_uid": "缺少 LINE UID 識別碼。"}
-            )
-
-        # 優先由 LINE UID 尋找
-        customer = Customer.objects.filter(
-            shop=shop, line_uid=line_uid
-        ).first()
-
-        # 如果此 LINE UID 沒來過，但手機號碼已存在 (例如舊客初次使用線上預約，或換 LINE)
-        if not customer and phone:
-            customer = Customer.objects.filter(shop=shop, phone=phone).first()
-            if customer:
-                # 自動更新/綁定新的 LINE UID
-                customer.line_uid = line_uid
-
-        if customer:
-            # 找到會員，更新為本次填寫的最新資料（包含更正名字、電話、信箱、LINE 暱稱）
-            customer.name = name
-            if line_display_name:
-                customer.line_display_name = line_display_name
-            if phone:
-                customer.phone = phone
-            if email:
-                customer.email = email
-            customer.save()
-        else:
-            # 完全新客，建立新會員建檔
-            customer = Customer.objects.create(
-                shop=shop,
-                line_uid=line_uid,
-                line_display_name=line_display_name,
-                name=name,
-                phone=phone,
-                email=email,
-            )
-
-        data["customer"] = customer
-
-        # 3. 驗證主服務項目
-        service_ids = data.get('service_ids', [])
-        if not service_ids:
-            raise serializers.ValidationError({"service_ids": "請至少選擇一項主服務項目。"})
-
-        services = list(ServiceItem.objects.filter(id__in=service_ids, is_addon=False))
-        if len(services) != len(service_ids):
-            raise serializers.ValidationError({"service_ids": "部分主服務項目不存在或為加購品項。"})
-
-        # 4. 驗證加購項目
-        addon_ids = data.get('addon_ids', [])
-        addon_items = list(ServiceItem.objects.filter(id__in=addon_ids, is_addon=True))
-        if len(addon_items) != len(addon_ids):
-            raise serializers.ValidationError({"addon_ids": "部分加購項目不存在或非合法加購品項。"})
-
-        # 5. 總工時計算與防超賣碰撞檢查
-        total_duration_minutes = sum(s.duration_minutes for s in services) + sum(addon.duration_minutes for addon in addon_items)
-        start_time = data['start_time']
-        end_time = start_time + datetime.timedelta(minutes=total_duration_minutes)
-
-        overlapping = Appointment.objects.filter(
-            provider=provider,
-            start_time__lt=end_time,
-            end_time__gt=start_time,
-            status__in=['PENDING', 'CONFIRMED']
-        ).exists()
-
-        if overlapping:
-            raise serializers.ValidationError({"start_time": "手腳太慢啦！這個時段剛剛被其他人預約了。"})
-
-        # 6. 金額預算
-        has_quote_service = any(getattr(s, 'price_type', None) == 'QUOTE' for s in services)
-        if has_quote_service:
-            data['final_price'] = None
-        else:
-            data['final_price'] = sum(s.price for s in services) + sum(addon.price for addon in addon_items)
-
-        # 7. 清理暫存欄位並賦予關聯
-        data['end_time'] = end_time
-        data['provider'] = provider
-        data['services_to_save'] = services
-        data['addons_to_save'] = addon_items 
-
-        data.pop('provider_id')
-        data.pop('service_ids')
-        data.pop('line_uid', None)
-        data.pop('line_display_name', None)
-        data.pop('customer_name', None)
-        data.pop('customer_phone', None)
-        data.pop('customer_email', None)
-        data.pop('addon_ids', None)
-
-        return data
-
     def create(self, validated_data):
-        services = validated_data.pop('services_to_save', [])
-        addon_items = validated_data.pop('addons_to_save', [])
-        
-        appointment = Appointment.objects.create(**validated_data)
-        
-        if services:
-            appointment.services.set(services)
-        if addon_items:
-            appointment.addons.set(addon_items)
-            
-        return appointment
-    
+        return _write_appointment(create_booking, validated_data)
+
+    def update(self, instance, validated_data):
+        return _write_appointment(
+            update_booking, instance.pk, validated_data,
+            shop_id=self.context.get('shop_id', instance.shop_id),
+        )
+
+
 class AdminCalendarCustomerSerializer(serializers.ModelSerializer):
     """管理端專用：客人基本資料"""
     class Meta:
@@ -255,6 +154,13 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
             'category'     # 💅 HAND (手部) / FOOT (足部) / PURE_REMOVAL (純卸甲) / ADDON (加購)
         ]
         read_only_fields = ['id']
+
+    def validate_provider_ids(self, provider_ids):
+        shop_id = self.context['request'].user.profile.shop_id
+        found_ids = Provider.objects.filter(shop_id=shop_id, id__in=provider_ids)
+        if found_ids.count() != len(set(provider_ids)):
+            raise NotFound()
+        return provider_ids
 
     def create(self, validated_data):
         # 1. 剝離出多對多的美甲師 ID 陣列
@@ -340,58 +246,28 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             'record'           # 1:1 施作紀錄 (色號、款式照片)
         ]
 
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get('record_only'):
+            fields['start_time'].required = False
+        return fields
+
+    def validate_service_ids(self, services):
+        shop_id = self.context['request'].user.profile.shop_id
+        if any(service.shop_id != shop_id for service in services):
+            raise NotFound()
+        return services
+
+    def create(self, validated_data):
+        raise serializers.ValidationError({'detail': '請使用預約建立端點建立預約。'})
+
     def update(self, instance, validated_data):
-        services_data = validated_data.pop('services', None)
-        record_data = validated_data.pop('record', None)
-
-        # 1. 更新基本欄位
-        instance.status = validated_data.get(
-            'status',
-            instance.status
+        profile = self.context['request'].user.profile
+        return _write_appointment(
+            update_appointment_record, instance.pk, validated_data, shop_id=profile.shop_id,
+            record_provider_id=profile.provider_id if self.context.get('record_only') else None,
         )
 
-        instance.start_time = validated_data.get(
-            'start_time',
-            instance.start_time
-        )
-
-        instance.memo = validated_data.get(
-            'memo',
-            instance.memo
-        )
-
-        instance.final_price = validated_data.get(
-            'final_price',
-            instance.final_price
-        )
-
-        instance.save()
-
-        # 2. 如果有修改主服務
-        if services_data is not None:
-            instance.services.set(services_data)
-
-        # 3. 重新計算 end_time
-        instance.sync_end_time()
-
-        # 4. 處理施作紀錄
-        if record_data is not None:
-            ServiceRecord.objects.update_or_create(
-                appointment=instance,
-                defaults={
-                    'shop': instance.shop,
-                    'materials_note': record_data.get(
-                        'materials_note',
-                        ''
-                    ),
-                    'image_url': record_data.get(
-                        'image_url',
-                        ''
-                    )
-                }
-            )
-
-        return instance
 
 # ==========================================
 # 1. 價目表模板管理 (Shop Settings)
@@ -427,43 +303,31 @@ class AppointmentDesignQuoteSerializer(serializers.ModelSerializer):
         read_only_fields = ['appointment']
 
     def update(self, instance, validated_data):
-        """
-        處理覆寫/更新結帳快照 (Update)
-        """
-        # 1. 將 items 陣列從驗證資料中抽離出來
-        items_data = validated_data.pop('items', [])
-
-        # 2. 更新主表 Quote 的基本欄位 (金額、明細文字)
+        items_data = validated_data.pop('items', None)
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
 
-        # 3. 處理快證明細：先清空舊的明細，再重新建立新的 (Snapshot 特性)
-        instance.items.all().delete()
-        for item_data in items_data:
-            AppointmentDesignItem.objects.create(quote=instance, **item_data)
-
+        if items_data is not None:
+            instance.items.all().delete()
+            self.create_items(instance, items_data)
         return instance
 
     def create(self, validated_data):
-        """
-        處理首次建立結帳快照 (Create)
-        """
         items_data = validated_data.pop('items', [])
-        # 從 context 取得綁定的預約單 (View 裡面會傳入)
         appointment = self.context['appointment']
-        
         quote = AppointmentDesignQuote.objects.create(
-            appointment=appointment, 
-            shop=appointment.shop,
+            appointment=appointment,
             **validated_data
         )
-        
-        # 建立明細
-        for item_data in items_data:
-            AppointmentDesignItem.objects.create(quote=quote, **item_data)
-            
+        self.create_items(quote, items_data)
         return quote
+
+    @staticmethod
+    def create_items(quote: AppointmentDesignQuote, items_data: list[dict]) -> None:
+        AppointmentDesignItem.objects.bulk_create([
+            AppointmentDesignItem(quote=quote, **item_data) for item_data in items_data
+        ])
 
 class ProviderShiftSerializer(serializers.ModelSerializer):
     """
@@ -474,31 +338,38 @@ class ProviderShiftSerializer(serializers.ModelSerializer):
         fields = ['id', 'provider', 'date', 'start_time', 'end_time', 'is_off', 'break_times']
         read_only_fields = ['id']
 
-    def validate(self, data):
-        """
-        防呆驗證：
-        1. 如果不是公休，上班時間必須早於下班時間。
-        2. 檢查 break_times 格式是否合法。
-        """
-        is_off = data.get('is_off', False)
-        start_time = data.get('start_time')
-        end_time = data.get('end_time')
-        break_times = data.get('break_times', [])
+    def validate_provider(self, provider):
+        if provider.shop_id != self.context['request'].user.profile.shop_id:
+            raise NotFound()
+        return provider
 
-        if not is_off:
-            if not start_time or not end_time:
-                raise serializers.ValidationError("上班日必須填寫完整的上班與下班時間。")
-            if start_time >= end_time:
-                raise serializers.ValidationError("上班時間必須早於下班時間。")
-            
-            # 💡 驗證自訂休息時段格式
-            if isinstance(break_times, list):
-                for b in break_times:
-                    b_start = b.get('start')
-                    b_end = b.get('end')
-                    if b_start and b_end and b_start >= b_end:
-                        raise serializers.ValidationError("休息時段的開始時間必須早於結束時間。")
-            else:
-                raise serializers.ValidationError("break_times 必須為陣列格式。")
-        
+    def validate(self, data):
+        is_off = data.get('is_off', getattr(self.instance, 'is_off', False))
+        if is_off:
+            if 'break_times' in data:
+                try:
+                    parse_break_times(data['break_times'])
+                except ValueError as error:
+                    raise serializers.ValidationError(str(error)) from error
+            data.update(start_time=None, end_time=None, break_times=[])
+            return data
+
+        start_time = data.get('start_time', getattr(self.instance, 'start_time', None))
+        end_time = data.get('end_time', getattr(self.instance, 'end_time', None))
+        break_times = data.get('break_times', getattr(self.instance, 'break_times', []))
+        if not start_time or not end_time:
+            raise serializers.ValidationError('上班日必須填寫完整的上班與下班時間。')
+        if start_time >= end_time:
+            raise serializers.ValidationError('上班時間必須早於下班時間。')
+        try:
+            breaks_within_shift(break_times, start_time, end_time)
+        except ValueError as error:
+            raise serializers.ValidationError(str(error)) from error
         return data
+
+
+class BatchProviderShiftSerializer(ProviderShiftSerializer):
+    class Meta(ProviderShiftSerializer.Meta):
+        # The view resolves the provider and checks dates for the whole batch.
+        read_only_fields = ('id', 'provider')
+        validators = []

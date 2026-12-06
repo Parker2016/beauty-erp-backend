@@ -5,12 +5,21 @@ from django.db import models
 from django.db.models import Sum, Count, Q
 from django.utils import timezone
 
+MAX_CALENDAR_DAYS = 90
+
 class AppointmentQuerySet(models.QuerySet):
     
     def for_shop_calendar(self, shop_id, start_date_str, end_date_str, provider_id=None):
         """核心邏輯：過濾行事曆時間區間 (支援依美甲師過濾)"""
-        start_d = datetime.strptime(start_date_str, '%Y-%m-%d').date()
-        end_d = datetime.strptime(end_date_str, '%Y-%m-%d').date()
+        try:
+            start_d = datetime.strptime(start_date_str, '%Y-%m-%d').date()
+            end_d = datetime.strptime(end_date_str, '%Y-%m-%d').date()
+        except ValueError as error:
+            raise ValueError('日期格式錯誤，請使用 YYYY-MM-DD。') from error
+        if end_d < start_d:
+            raise ValueError('結束日期不可早於開始日期。')
+        if (end_d - start_d).days + 1 > MAX_CALENDAR_DAYS:
+            raise ValueError(f'行事曆單次查詢最多 {MAX_CALENDAR_DAYS} 天。')
         
         aware_start = timezone.make_aware(datetime.combine(start_d, time.min))
         aware_end = timezone.make_aware(datetime.combine(end_d, time.max))

@@ -1,10 +1,7 @@
-from django.db import models
+from django.db import models, transaction
 import datetime
 from django.utils import timezone
-from django.db.models import Q
 from .managers import AppointmentQuerySet
-from django.core.exceptions import ObjectDoesNotExist
-import calendar
 
 class Shop(models.Model):
     """多租戶架構核心：店家模型"""
@@ -41,335 +38,16 @@ class Provider(models.Model):
     def __str__(self):
         return self.name
     
-    def get_available_slots(self, target_date: datetime.date, service_items, addon_items: list = None) -> list:
-        current_tz = timezone.get_current_timezone()
+    def get_available_slots(self, target_date: datetime.date, service_items, addon_items=None) -> list:
+        from .availability import available_slots
 
-        try:
-            shift = self.shifts.get(date=target_date)
-        except ObjectDoesNotExist:
-            return []
+        return available_slots(self, target_date, service_items, addon_items)
 
-        if shift.is_off or not shift.start_time or not shift.end_time:
-            return []
+    def get_month_availability(self, year: int, month: int, service_items, addon_items=None) -> dict:
+        from .availability import month_availability
 
-        work_start_dt = timezone.make_aware(
-            datetime.datetime.combine(target_date, shift.start_time), 
-            current_tz
-        )
-        work_end_dt = timezone.make_aware(
-            datetime.datetime.combine(target_date, shift.end_time), 
-            current_tz
-        )
+        return month_availability(self, year, month, service_items, addon_items)
 
-        occupied_appointments = self.appointments.filter(
-            start_time__lt=work_end_dt,
-            end_time__gt=work_start_dt
-        ).exclude(
-            status='CANCELLED'
-        ).order_by('start_time')
-
-        break_intervals = []
-        if shift.break_times:
-            for b in shift.break_times:
-                b_start_time = datetime.datetime.strptime(b.get('start'), '%H:%M').time()
-                b_end_time = datetime.datetime.strptime(b.get('end'), '%H:%M').time()
-                
-                b_start_dt = timezone.make_aware(datetime.datetime.combine(target_date, b_start_time), current_tz)
-                b_end_dt = timezone.make_aware(datetime.datetime.combine(target_date, b_end_time), current_tz)
-                
-                break_intervals.append({'start_time': b_start_dt, 'end_time': b_end_dt})
-
-        if isinstance(service_items, (list, tuple)):
-            main_duration = sum(s.duration_minutes for s in service_items)
-        else:
-            main_duration = getattr(service_items, 'duration_minutes', 0)
-
-        addon_duration = sum(addon.duration_minutes for addon in addon_items) if addon_items else 0
-        total_duration_minutes = main_duration + addon_duration
-
-        service_duration = datetime.timedelta(minutes=total_duration_minutes)
-        slot_interval = datetime.timedelta(minutes=30) 
-        
-        available_slots = []
-        current_time = work_start_dt
-
-        while current_time + service_duration <= work_end_dt:
-            slot_start = current_time
-            slot_end = current_time + service_duration
-            is_overlapping = False
-
-            for appt in occupied_appointments:
-                if slot_start < appt.end_time and slot_end > appt.start_time:
-                    is_overlapping = True
-                    break 
-
-            if not is_overlapping:
-                for break_item in break_intervals:
-                    if slot_start < break_item['end_time'] and slot_end > break_item['start_time']:
-                        is_overlapping = True
-                        break
-
-            if not is_overlapping:
-                available_slots.append({
-                    "start_time": slot_start.isoformat(),
-                    "end_time": slot_end.isoformat()
-                })
-
-            current_time += slot_interval
-
-        return available_slots
-
-    def get_month_availability(
-        self,
-        year: int,
-        month: int,
-        service_items,
-        addon_items: list = None,
-    ) -> dict:
-        current_tz = timezone.get_current_timezone()
-        _, num_days = calendar.monthrange(year, month)
-        today = timezone.localdate()
-
-        month_start_date = datetime.date(year, month, 1)
-        month_end_date = datetime.date(year, month, num_days)
-
-        # 1. 一次撈整月排班
-        shifts = {
-            s.date: s
-            for s in self.shifts.filter(
-                date__range=(month_start_date, month_end_date)
-            )
-        }
-
-        # 2. 整月時間範圍
-        month_start_dt = timezone.make_aware(
-            datetime.datetime.combine(
-                month_start_date,
-                datetime.time.min
-            ),
-            current_tz,
-        )
-
-        # 使用「下個月第一天」當上界，比 time.max 更乾淨
-        if month == 12:
-            next_month_date = datetime.date(year + 1, 1, 1)
-        else:
-            next_month_date = datetime.date(year, month + 1, 1)
-
-        next_month_dt = timezone.make_aware(
-            datetime.datetime.combine(
-                next_month_date,
-                datetime.time.min
-            ),
-            current_tz,
-        )
-
-        # 3. 一次撈整月有效預約
-        month_appointments = list(
-            self.appointments.filter(
-                start_time__lt=next_month_dt,
-                end_time__gt=month_start_dt,
-            )
-            .exclude(status='CANCELLED')
-            .order_by('start_time')
-        )
-
-        # 4. 計算服務總時長
-        if isinstance(service_items, (list, tuple)):
-            main_duration = sum(
-                s.duration_minutes
-                for s in service_items
-            )
-        else:
-            main_duration = getattr(
-                service_items,
-                'duration_minutes',
-                0
-            )
-
-        addon_duration = (
-            sum(
-                addon.duration_minutes
-                for addon in addon_items
-            )
-            if addon_items
-            else 0
-        )
-
-        total_duration_minutes = (
-            main_duration + addon_duration
-        )
-
-        # 防呆
-        if total_duration_minutes <= 0:
-            return {
-                'month_status': {},
-                'first_available_date': None,
-            }
-
-        service_duration = datetime.timedelta(
-            minutes=total_duration_minutes
-        )
-
-        slot_interval = datetime.timedelta(minutes=30)
-
-        month_status = {}
-        first_available_date = None
-
-        # =========================
-        # 每一天開始計算
-        # =========================
-
-        for day in range(1, num_days + 1):
-            target_date = datetime.date(
-                year,
-                month,
-                day
-            )
-
-            date_str = target_date.isoformat()
-
-            # 過去日期
-            if target_date < today:
-                month_status[date_str] = 'PAST'
-                continue
-
-            # 排班
-            shift = shifts.get(target_date)
-
-            if (
-                not shift
-                or shift.is_off
-                or not shift.start_time
-                or not shift.end_time
-            ):
-                month_status[date_str] = 'OFF'
-                continue
-
-            work_start_dt = timezone.make_aware(
-                datetime.datetime.combine(
-                    target_date,
-                    shift.start_time
-                ),
-                current_tz
-            )
-
-            work_end_dt = timezone.make_aware(
-                datetime.datetime.combine(
-                    target_date,
-                    shift.end_time
-                ),
-                current_tz
-            )
-
-            # 5. 當天所有「有碰到工作時間」的預約
-            day_appointments = [
-                appt
-                for appt in month_appointments
-                if (
-                    appt.start_time < work_end_dt
-                    and appt.end_time > work_start_dt
-                )
-            ]
-
-            # 6. 休息時間
-            break_intervals = []
-
-            if shift.break_times:
-                for b in shift.break_times:
-                    try:
-                        b_start_t = datetime.datetime.strptime(
-                            b.get('start'),
-                            '%H:%M'
-                        ).time()
-
-                        b_end_t = datetime.datetime.strptime(
-                            b.get('end'),
-                            '%H:%M'
-                        ).time()
-
-                        b_start_dt = timezone.make_aware(
-                            datetime.datetime.combine(
-                                target_date,
-                                b_start_t
-                            ),
-                            current_tz
-                        )
-
-                        b_end_dt = timezone.make_aware(
-                            datetime.datetime.combine(
-                                target_date,
-                                b_end_t
-                            ),
-                            current_tz
-                        )
-
-                        break_intervals.append({
-                            'start_time': b_start_dt,
-                            'end_time': b_end_dt
-                        })
-
-                    except (TypeError, ValueError):
-                        continue
-
-            # 7. 檢查今天是否至少存在一個可預約 slot
-            has_slot = False
-            current_time = work_start_dt
-
-            while (
-                current_time + service_duration
-                <= work_end_dt
-            ):
-                slot_start = current_time
-                slot_end = current_time + service_duration
-
-                is_overlapping = False
-
-                # ---------------------
-                # 預約碰撞
-                # ---------------------
-                for appt in day_appointments:
-                    if (
-                        slot_start < appt.end_time
-                        and slot_end > appt.start_time
-                    ):
-                        is_overlapping = True
-                        break
-
-                # ---------------------
-                # 休息時間碰撞
-                # ---------------------
-                if not is_overlapping:
-                    for break_item in break_intervals:
-                        if (
-                            slot_start < break_item['end_time']
-                            and slot_end > break_item['start_time']
-                        ):
-                            is_overlapping = True
-                            break
-
-                # 找到一個可以預約的時段
-                if not is_overlapping:
-                    has_slot = True
-                    break
-
-                # 沒找到，繼續往下一個 30 分鐘
-                current_time += slot_interval
-
-            # 8. 今天最終狀態
-            if has_slot:
-                month_status[date_str] = 'AVAILABLE'
-
-                if first_available_date is None:
-                    first_available_date = date_str
-
-            else:
-                month_status[date_str] = 'FULL'
-
-        return {
-            'month_status': month_status,
-            'first_available_date': first_available_date,
-        }
 
 class ProviderShift(models.Model):
     """美甲師每日班表模型"""
@@ -475,21 +153,9 @@ class Appointment(models.Model):
         return f"{customer_name} - {service_names} ({time_str})"
 
     def calculate_end_time(self):
-        service_minutes = sum(
-            service.duration_minutes
-            for service in self.services.all()
-        )
+        from .availability import service_duration
 
-        addon_minutes = sum(
-            addon.duration_minutes
-            for addon in self.addons.all()
-        )
-
-        total_minutes = service_minutes + addon_minutes
-
-        return self.start_time + datetime.timedelta(
-            minutes=total_minutes
-        )
+        return self.start_time + service_duration(self.services.all(), self.addons.all())
 
     def sync_end_time(self):
         self.end_time = self.calculate_end_time()
@@ -541,16 +207,18 @@ class AppointmentDesignQuote(models.Model):
     formatted_receipt = models.TextField(blank=True, verbose_name="格式化明細文字快照")
     created_at = models.DateTimeField(auto_now_add=True)
 
+    @transaction.atomic
     def save(self, *args, **kwargs):
-        # 自動從關聯的 appointment 帶入 shop，維持資料一致性
-        if self.appointment and not self.shop_id:
-            self.shop = self.appointment.shop
-            
+        appointment = Appointment.objects.select_for_update().get(pk=self.appointment_id)
+        if not self.shop_id:
+            self.shop_id = appointment.shop_id
+
         super().save(*args, **kwargs)
-        
-        if self.appointment and self.appointment.final_price != self.total_amount:
-            self.appointment.final_price = self.total_amount
-            self.appointment.save(update_fields=['final_price'])
+
+        if appointment.final_price != self.total_amount:
+            appointment.final_price = self.total_amount
+            appointment.save(update_fields=['final_price'])
+        self.appointment.final_price = appointment.final_price
 
 class AppointmentDesignItem(models.Model):
     """結帳單項目明細快照"""

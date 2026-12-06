@@ -31,14 +31,14 @@ def send_line_push_message(to_id: str, messages: list) -> bool:
     try:
         response = requests.post(LINE_PUSH_URL, json=payload, headers=headers, timeout=5)
         if response.status_code == 200:
-            logger.info(f"LINE 推播成功發送至: {to_id}")
+            logger.info("LINE 推播成功")
             return True
-        else:
-            logger.error(f"LINE 推播失敗 (HTTP {response.status_code}): {response.text}")
-            return False
-    except Exception as e:
-        logger.error(f"LINE 推播連線異常: {str(e)}")
-        return False
+        logger.warning("LINE 推播失敗，HTTP 狀態碼=%s", response.status_code)
+    except requests.Timeout:
+        logger.warning("LINE 推播逾時")
+    except requests.RequestException as error:
+        logger.warning("LINE 推播連線異常，錯誤類型=%s", type(error).__name__)
+    return False
 
 
 def notify_new_appointment_to_group(appointment) -> bool:
