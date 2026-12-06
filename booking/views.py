@@ -10,6 +10,7 @@ from django.shortcuts import get_object_or_404
 from accounts.models import UserRole
 from accounts.permissions import CanEditServiceRecord, ShopAccessMixin
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
+from .services import delete_appointment
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer,
     AppointmentCreateSerializer, 
@@ -289,6 +290,9 @@ class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
             context['shop_id'] = self.request.user.profile.shop_id
         return context
 
+    def perform_destroy(self, instance):
+        delete_appointment(instance.pk, shop_id=self.request.user.profile.shop_id)
+
     def perform_create(self, serializer):
         # 1. 寫入資料庫並取得 appointment 實例
         appointment = serializer.save()
@@ -384,6 +388,9 @@ class AdminAppointmentRecordViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(shop_id=self.request.user.profile.shop_id)
+
+    def perform_destroy(self, instance):
+        delete_appointment(instance.pk, shop_id=self.request.user.profile.shop_id)
 
     def get_serializer_context(self):
         context = super().get_serializer_context()

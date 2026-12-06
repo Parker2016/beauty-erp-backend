@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin
 from import_export import resources
 from import_export.admin import ImportExportModelAdmin
@@ -5,6 +6,7 @@ from .models import (
     Shop, Customer, Provider, ServiceItem, Appointment, ServiceRecord,
     DesignPriceItem, AppointmentDesignQuote, AppointmentDesignItem
 )
+from .services import prepare_admin_appointment
 
 @admin.register(Shop)
 class ShopAdmin(admin.ModelAdmin):
@@ -27,8 +29,28 @@ class ServiceItemAdmin(admin.ModelAdmin):
     filter_horizontal = ('providers',)
 
 
+class AppointmentAdminForm(forms.ModelForm):
+    class Meta:
+        model = Appointment
+        fields = '__all__'
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        end_time = self.fields.get('end_time')
+        if end_time is not None:
+            end_time.required = False
+            end_time.disabled = True
+
+    def clean(self) -> dict:
+        data = super().clean()
+        if not self.errors:
+            data['end_time'] = prepare_admin_appointment(self.instance.pk, data)
+        return data
+
+
 @admin.register(Appointment)
 class AppointmentAdmin(admin.ModelAdmin):
+    form = AppointmentAdminForm
     list_display = (
         'id', 'customer', 'get_services', 'get_addons', 
         'start_time', 'final_price', 'status', 'shop'

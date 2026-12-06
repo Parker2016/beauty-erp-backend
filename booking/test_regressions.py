@@ -23,7 +23,6 @@ class BookingRegressionTests(BookingFixtures, APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertNotIn(appointment.pk, [record['id'] for record in response.json()])
 
-    @expectedFailure
     def test_two_requests_validated_before_write_cannot_both_book(self):
         # Interleave the normal API calls at the validation/write boundary.
         perform_create = AppointmentViewSet.perform_create
@@ -46,8 +45,9 @@ class BookingRegressionTests(BookingFixtures, APITestCase):
             [response.status_code, competing_response.status_code],
             [status.HTTP_201_CREATED, status.HTTP_400_BAD_REQUEST],
         )
+        self.assertEqual(Customer.objects.filter(shop=self.shop).count(), 1)
+        self.notify.assert_called_once()
 
-    @expectedFailure
     def test_rejected_booking_does_not_create_customer(self):
         payload = self.booking_payload()
         payload['service_ids'] = []
