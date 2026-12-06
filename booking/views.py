@@ -10,8 +10,9 @@ from django.shortcuts import get_object_or_404
 from accounts.models import UserRole
 from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin
 from .availability import services_in_shop
+from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
-from .services import delete_appointment
+from .services import build_dashboard_period, delete_appointment
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
     AppointmentCreateSerializer, AppointmentDetailSerializer,
@@ -245,20 +246,23 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     staff_actions = {'calendar_appointments', 'dashboard_stats'}
 
+    def _dashboard_appointments(self) -> AppointmentQuerySet:
+        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
+        provider_id = self.request.query_params.get('provider_id')
+        if provider_id is None or provider_id == 'all':
+            return appointments
+        if not provider_id.isascii() or not provider_id.isdecimal() or not provider_id.strip('0'):
+            raise ValueError('provider_id 請使用正整數或 all。')
+        return appointments.filter(provider_id=provider_id)
+
     @action(detail=False, methods=['get'], url_path='calendar')
     def calendar_appointments(self, request):
         """1. 行事曆區間資料"""
-        start_date = request.query_params.get('start_date')
-        end_date = request.query_params.get('end_date')
-        shop_id = request.user.profile.shop_id
-        provider_id = request.query_params.get('provider_id') # 💡 抓取選定的美甲師 ID
-
-        if not start_date or not end_date:
-            return Response({"error": "請提供 start_date 與 end_date"}, status=400)
-
-        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
         try:
-            queryset = appointments.for_shop_calendar(shop_id, start_date, end_date, provider_id)
+            start, end = parse_dashboard_date_range(
+                request.query_params.get('start_date'), request.query_params.get('end_date'),
+            )
+            queryset = self._dashboard_appointments().for_calendar(start, end)
         except ValueError as error:
             return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
         serializer = AdminCalendarAppointmentSerializer(queryset, many=True)
@@ -267,11 +271,19 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     @action(detail=False, methods=['get'], url_path='stats')
     def dashboard_stats(self, request):
         """2. 看板營收指標"""
-        shop_id = request.user.profile.shop_id
-        provider_id = request.query_params.get('provider_id') # 💡 抓取選定的美甲師 ID
-        
-        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
-        stats_data = appointments.get_dashboard_stats(shop_id, provider_id)
+        today = taipei_today()
+        start_date = request.query_params.get('start_date')
+        end_date = request.query_params.get('end_date')
+        try:
+            if start_date is None and end_date is None:
+                start, end = month_dates(today)
+            else:
+                start, end = parse_dashboard_date_range(start_date, end_date)
+            appointments = self._dashboard_appointments()
+        except ValueError as error:
+            return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        stats_data = appointments.get_dashboard_stats(today)
+        stats_data['period'] = build_dashboard_period(appointments, start, end)
         return Response(stats_data)
 
 

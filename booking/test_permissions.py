@@ -183,6 +183,25 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json(), [])
 
+    def test_stats_provider_filter_cannot_widen_shop_or_staff_scope(self):
+        params = {'start_date': '2030-02-15', 'end_date': '2030-02-15', 'shop_id': self.other_shop.pk}
+        path = '/api/admin/stats/'
+        for authenticate, own_total, coworker_total, shop_total in (
+            (self.authenticate, 100, 200, 300),
+            (self.authenticate_staff, 100, 0, 100),
+        ):
+            authenticate()
+            for provider, expected in (('all', shop_total), (self.provider.pk, own_total),
+                                       (self.coworker.pk, coworker_total), (self.other_provider.pk, 0)):
+                with self.subTest(provider=provider, expected=expected):
+                    response = self.client.get(path, {**params, 'provider_id': provider})
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.json()['period']['revenue'], {
+                        'total': expected,
+                        'by_payment_method': {'CASH': 0, 'TRANSFER': 0, 'UNCLASSIFIED': expected},
+                        'by_service_category': {'NAIL': expected, 'EAR': 0},
+                    })
+
     def assert_scoped_lists(self, appointment_ids, shift_ids):
         lists = (
             ('/api/appointments/', appointment_ids),

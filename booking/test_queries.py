@@ -1,6 +1,7 @@
 from datetime import date, time
 
 from django.contrib import admin
+from django.contrib.auth.models import User
 from django.test import RequestFactory
 from django.utils.dateparse import parse_datetime
 from rest_framework.test import APITestCase
@@ -50,7 +51,7 @@ class BookingQueryTests(BookingFixtures, APITestCase):
         self.assertEqual(data['month_status']['2030-02-18'], 'AVAILABLE')
         self.assertEqual(data['first_available_date'], '2030-02-18')
 
-    def test_calendar_accepts_frontend_week_month_and_ninety_day_range(self):
+    def test_dashboard_accepts_frontend_week_month_and_ninety_day_range(self):
         self.authenticate()
         for start_date, end_date in (
             ('2030-01-28', '2030-02-03'),  # Monday to Sunday across months
@@ -63,17 +64,48 @@ class BookingQueryTests(BookingFixtures, APITestCase):
                 })
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json(), [])
-
-    def test_calendar_rejects_overlong_reversed_and_invalid_ranges(self):
-        self.authenticate()
-        for start_date, end_date, message in (
-            ('2030-01-01', '2030-04-01', '行事曆單次查詢最多 90 天。'),
-            ('2030-02-01', '2030-01-30', '結束日期不可早於開始日期。'),
-            ('2030-02-30', '2030-03-01', '日期格式錯誤，請使用 YYYY-MM-DD。'),
-        ):
-            with self.subTest(start_date=start_date, end_date=end_date):
-                response = self.client.get('/api/admin/calendar/', {
+                stats = self.client.get('/api/admin/stats/', {'start_date': start_date, 'end_date': end_date})
+                self.assertEqual(stats.status_code, 200)
+                self.assertEqual(stats.json()['period'], {
                     'start_date': start_date, 'end_date': end_date,
+                    'revenue': {'total': 0, 'by_payment_method': {'CASH': 0, 'TRANSFER': 0, 'UNCLASSIFIED': 0},
+                                'by_service_category': {'NAIL': 0, 'EAR': 0}},
+                    'counts': {'total': 0, 'confirmed': 0, 'pending': 0},
                 })
-                self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json(), {'error': message})
+
+    def test_dashboard_rejects_overlong_reversed_incomplete_and_invalid_ranges(self):
+        self.authenticate()
+        for params, message in (
+            ({'start_date': '2030-01-01', 'end_date': '2030-04-01'}, '行事曆單次查詢最多 90 天。'),
+            ({'start_date': '2030-02-01', 'end_date': '2030-01-30'}, '結束日期不可早於開始日期。'),
+            ({'start_date': '2030-02-30', 'end_date': '2030-03-01'}, '日期格式錯誤，請使用 YYYY-MM-DD。'),
+            ({'start_date': '2030-2-01', 'end_date': '2030-03-01'}, '日期格式錯誤，請使用 YYYY-MM-DD。'),
+            ({'start_date': '2030-02-01'}, '請提供 start_date 與 end_date'),
+            ({'end_date': '2030-02-28'}, '請提供 start_date 與 end_date'),
+            ({'start_date': '', 'end_date': ''}, '請提供 start_date 與 end_date'),
+            ({'start_date': '2030-02-01', 'end_date': '2030-02-28', 'provider_id': '0'},
+             'provider_id 請使用正整數或 all。'),
+        ):
+            for path in ('/api/admin/calendar/', '/api/admin/stats/'):
+                with self.subTest(path=path, params=params):
+                    response = self.client.get(path, params)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(response.json(), {'error': message})
+
+    def test_period_stats_uses_fixed_query_count_for_one_or_many_appointments(self):
+        manager = User.objects.select_related('profile').get(pk=self.user.pk)
+        self.client.force_authenticate(user=manager)
+        params = {'start_date': '2030-02-15', 'end_date': '2030-02-15'}
+        first = self.make_appointment()
+        for added, expected_total in ((0, 1200), (10, 13200)):
+            for _ in range(added):
+                appointment = Appointment.objects.create(
+                    shop=self.shop, provider=self.provider, customer=first.customer,
+                    start_time=first.start_time, end_time=first.end_time, final_price=first.final_price,
+                )
+                appointment.services.add(self.service)
+                appointment.addons.add(self.addon)
+            with self.assertNumQueries(4):
+                response = self.client.get('/api/admin/stats/', params)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['period']['revenue']['total'], expected_total)
