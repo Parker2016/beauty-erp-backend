@@ -1,8 +1,9 @@
-from datetime import date, time
+from datetime import date, time, timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
 from django.contrib.auth.models import User
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -165,6 +166,111 @@ class BookingContractTests(BookingFixtures, APITestCase):
             'memo': 'Test note', 'addons': [self.service_summary(self.addon)],
             'final_price': 1200, 'payment_method': None,
         }])
+
+    def test_calendar_and_stats_use_same_taipei_boundaries_for_past_month_and_cross_month_week(self):
+        customer = Customer.objects.create(shop=self.shop, name='Dashboard guest')
+        appointments = []
+        for timestamp, amount in (
+            ('2030-01-31T15:59:59.999999Z', 10),
+            ('2030-01-31T16:00:00Z', 20),
+            ('2030-02-01T16:00:00Z', 30),
+            ('2030-02-28T15:59:59.999999Z', 40),
+            ('2030-02-28T16:00:00Z', 50),
+            ('2030-03-01T16:15:00Z', 60),
+        ):
+            start = parse_datetime(timestamp)
+            appointments.append(Appointment.objects.create(
+                shop=self.shop, provider=self.provider, customer=customer,
+                start_time=start, end_time=start + timedelta(hours=1), final_price=amount,
+            ))
+        self.authenticate()
+
+        now = parse_datetime('2030-03-01T16:30:00Z')
+        with timezone.override('America/Los_Angeles'), patch('booking.managers.timezone.now', return_value=now):
+            for start, end, expected, total in (
+                ('2030-02-01', '2030-02-28', appointments[1:4], 90),
+                ('2030-01-28', '2030-02-03', appointments[:3], 60),
+            ):
+                with self.subTest(start=start, end=end):
+                    params = {'start_date': start, 'end_date': end}
+                    calendar = self.client.get('/api/admin/calendar/', params)
+                    stats = self.client.get('/api/admin/stats/', params)
+                    self.assertEqual(calendar.status_code, status.HTTP_200_OK)
+                    self.assertEqual(stats.status_code, status.HTTP_200_OK)
+                    self.assertEqual([item['id'] for item in calendar.json()], [item.pk for item in expected])
+                    data = stats.json()
+                    self.assertEqual(data['period']['start_date'], start)
+                    self.assertEqual(data['period']['end_date'], end)
+                    self.assertEqual(data['period']['revenue']['total'], total)
+                    self.assertEqual(data['revenue']['month'], 110)
+                    self.assertEqual(data['revenue']['today'], 60)
+
+    def test_stats_without_dates_retains_legacy_metrics_and_defaults_to_taipei_month(self):
+        self.make_appointment()
+        self.authenticate()
+        now = parse_datetime('2030-02-14T16:15:00Z')
+        with timezone.override('America/Los_Angeles'), patch('booking.managers.timezone.now', return_value=now):
+            response = self.client.get('/api/admin/stats/')
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            'revenue': {'today': 1200, 'week': 1200, 'month': 1200},
+            'today_counts': {'total': 1, 'confirmed': 1, 'pending': 0},
+            'period': {
+                'start_date': '2030-02-01', 'end_date': '2030-02-28',
+                'revenue': {'total': 1200, 'by_payment_method': {'CASH': 0, 'TRANSFER': 0, 'UNCLASSIFIED': 1200},
+                            'by_service_category': {'NAIL': 1200, 'EAR': 0}},
+                'counts': {'total': 1, 'confirmed': 1, 'pending': 0},
+            },
+        })
+
+    def test_stats_splits_each_appointment_and_reconciles_both_breakdowns(self):
+        ear = ServiceItem.objects.create(shop=self.shop, name='采耳', category='EAR', price=500, duration_minutes=30)
+        free_ear = ServiceItem.objects.create(
+            shop=self.shop, name='采耳體驗', category='EAR', price=0, duration_minutes=30,
+        )
+        free_nail = ServiceItem.objects.create(
+            shop=self.shop, name='免費卸甲', category='PURE_REMOVAL', price=0, duration_minutes=15,
+        )
+        free_addon = ServiceItem.objects.create(
+            shop=self.shop, name='免費加購', category='ADDON', is_addon=True, price=0, duration_minutes=15,
+        )
+        self.authenticate()
+        params = {'start_date': '2030-02-15', 'end_date': '2030-02-15'}
+        customer = Customer.objects.create(shop=self.shop, name='Dashboard guest')
+        expected = {'total': 0, 'by_payment_method': {'CASH': 0, 'TRANSFER': 0, 'UNCLASSIFIED': 0},
+                    'by_service_category': {'NAIL': 0, 'EAR': 0}}
+        for name, main, addons, amount, state, method, ear_amount in (
+            ('純美甲', [self.service], [self.addon], 121, 'PENDING', 'CASH', 0),
+            ('純采耳', [ear], [], 499, 'COMPLETED', 'TRANSFER', 499),
+            ('混合折扣', [self.service, ear], [self.addon], 1001, 'CONFIRMED', None, 294),
+            ('零定價混合', [free_nail, free_ear], [free_addon], 5, 'CONFIRMED', 'CASH', 2),
+            ('無服務歷史單', [], [], 63, 'CONFIRMED', None, 0),
+            ('負額半元進位', [free_nail, free_ear], [], -1, 'COMPLETED', 'TRANSFER', -1),
+            ('未定價', [ear], [], None, 'CONFIRMED', 'TRANSFER', 0),
+            ('已取消', [ear], [], 999, 'CANCELLED', 'CASH', 0),
+        ):
+            with self.subTest(name=name):
+                appointment = Appointment.objects.create(
+                    shop=self.shop, provider=self.provider, customer=customer, status=state,
+                    start_time=parse_datetime(self.start), end_time=parse_datetime(self.end),
+                    final_price=amount, payment_method=method,
+                )
+                appointment.services.set(main)
+                appointment.addons.set(addons)
+                recognized = (amount or 0) if state != 'CANCELLED' else 0
+                expected['total'] += recognized
+                expected['by_payment_method'][method or 'UNCLASSIFIED'] += recognized
+                expected['by_service_category']['EAR'] += ear_amount
+                expected['by_service_category']['NAIL'] += recognized - ear_amount
+
+                response = self.client.get('/api/admin/stats/', params)
+                self.assertEqual(response.status_code, status.HTTP_200_OK)
+                self.assertEqual(response.json()['period']['revenue'], expected)
+
+        period = response.json()['period']
+        self.assertEqual(period['counts'], {'total': 8, 'confirmed': 4, 'pending': 1})
+        for field in ('by_payment_method', 'by_service_category'):
+            self.assertEqual(sum(period['revenue'][field].values()), period['revenue']['total'])
 
     def test_admin_service_record_detail(self):
         appointment = self.make_appointment()

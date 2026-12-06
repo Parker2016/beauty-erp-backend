@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+from itertools import chain
 from typing import Iterable, Optional, Sequence
 
 from django.core.exceptions import ValidationError
@@ -10,10 +11,67 @@ from .availability import (
     OCCUPIED_STATUSES, occupied_appointments, service_duration, services_in_shop,
     validate_bookable_window,
 )
+from .managers import AppointmentQuerySet, REVENUE_STATUSES
 from .models import Appointment, Customer, Provider, ServiceItem, ServiceRecord
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
+
+
+def _ear_revenue(appointment: Appointment, amount: int) -> int:
+    ear_prices = []
+    nail_prices = []
+    for item in chain(appointment.services.all(), appointment.addons.all()):
+        prices = ear_prices if item.category == 'EAR' else nail_prices
+        prices.append(max(0, int(item.price)))
+    if not ear_prices:
+        return 0
+    if not nail_prices:
+        return amount
+
+    ear_weight, nail_weight = sum(ear_prices), sum(nail_prices)
+    if not (ear_weight or nail_weight):
+        ear_weight, nail_weight = len(ear_prices), len(nail_prices)
+    total_weight = ear_weight + nail_weight
+    # 以整數運算對絕對值四捨五入；負金額採相同的分攤比例。
+    rounded = (2 * abs(amount) * ear_weight + total_weight) // (2 * total_weight)
+    return -rounded if amount < 0 else rounded
+
+
+def build_dashboard_period(appointments: AppointmentQuerySet, start: date, end: date) -> dict:
+    payment_revenue = dict.fromkeys(Appointment.PaymentMethod.values, 0)
+    payment_revenue['UNCLASSIFIED'] = 0
+    service_revenue = {'NAIL': 0, 'EAR': 0}
+    counts = {'total': 0, 'confirmed': 0, 'pending': 0}
+    total = 0
+
+    for appointment in appointments.in_date_range(start, end).prefetch_related('services', 'addons'):
+        counts['total'] += 1
+        if appointment.status in ('CONFIRMED', 'PENDING'):
+            counts[appointment.status.lower()] += 1
+        if appointment.status not in REVENUE_STATUSES or not appointment.final_price:
+            continue
+
+        amount = appointment.final_price
+        total += amount
+        method = appointment.payment_method
+        if method not in payment_revenue:
+            method = 'UNCLASSIFIED'
+        payment_revenue[method] += amount
+        ear_amount = _ear_revenue(appointment, amount)
+        service_revenue['EAR'] += ear_amount
+        service_revenue['NAIL'] += amount - ear_amount
+
+    return {
+        'start_date': start.isoformat(),
+        'end_date': end.isoformat(),
+        'revenue': {
+            'total': total,
+            'by_payment_method': payment_revenue,
+            'by_service_category': service_revenue,
+        },
+        'counts': counts,
+    }
 
 
 def _lock_providers(*provider_ids: int, shop_id: Optional[int] = None) -> dict[int, Provider]:
