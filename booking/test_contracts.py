@@ -1,0 +1,220 @@
+from datetime import date, time
+from decimal import Decimal
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.utils.dateparse import parse_datetime
+from rest_framework import status
+from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+
+from accounts.models import UserProfile, UserRole
+from booking.models import (
+    Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
+    DesignPriceCategory, Provider, ProviderShift, ServiceItem, ServiceRecord, Shop,
+)
+
+
+class BookingFixtures:
+    start = '2030-02-15T11:30:00+08:00'
+    end = '2030-02-15T13:00:00+08:00'
+    password = 'test-password'
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.shop = Shop.objects.create(name='Test shop')
+        cls.provider = Provider.objects.create(shop=cls.shop, name='Stylist')
+        cls.user = User.objects.create_user('manager', password=cls.password)
+        UserProfile.objects.create(
+            user=cls.user, shop=cls.shop, provider=cls.provider, role=UserRole.MANAGER,
+        )
+        cls.service = ServiceItem.objects.create(
+            shop=cls.shop, name='Manicure', duration_minutes=60, price=1000,
+        )
+        cls.addon = ServiceItem.objects.create(
+            shop=cls.shop, name='Nail art', duration_minutes=30, price=200,
+            is_addon=True, category='ADDON',
+        )
+        cls.service.providers.add(cls.provider)
+        cls.addon.providers.add(cls.provider)
+        ProviderShift.objects.create(
+            provider=cls.provider, date=date(2030, 2, 15),
+            start_time=time(10), end_time=time(13),
+            break_times=[{'start': '11:00', 'end': '11:30'}],
+        )
+
+    def setUp(self):
+        super().setUp()
+        notification = patch('booking.views.notify_new_appointment_to_group', return_value=True)
+        self.notify = notification.start()
+        self.addCleanup(notification.stop)
+        transport = patch('requests.sessions.Session.request', side_effect=AssertionError('Network disabled'))
+        request = transport.start()
+        self.addCleanup(transport.stop)
+        self.addCleanup(request.assert_not_called)
+
+    def authenticate(self):
+        response = self.client.post('/api/auth/login/', {
+            'username': self.user.username, 'password': self.password,
+        })
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {response.json()['access']}")
+
+    def booking_payload(self, line_uid='U-new-customer'):
+        return {
+            'provider_id': self.provider.pk,
+            'service_ids': [self.service.pk],
+            'addon_ids': [self.addon.pk],
+            'line_uid': line_uid,
+            'customer_name': 'Guest',
+            'start_time': self.start,
+            'memo': 'Test note',
+        }
+
+    def make_appointment(self, *, shop=None, provider=None):
+        shop = shop or self.shop
+        provider = provider or self.provider
+        customer = Customer.objects.create(
+            shop=shop, name='Booked guest', phone='0900000000', line_display_name='Guest LINE',
+        )
+        appointment = Appointment.objects.create(
+            shop=shop, provider=provider, customer=customer,
+            start_time=parse_datetime(self.start), end_time=parse_datetime(self.end),
+            status='CONFIRMED', memo='Test note', final_price=1200,
+        )
+        if shop == self.shop:
+            appointment.services.add(self.service)
+            appointment.addons.add(self.addon)
+        return appointment
+
+
+class BookingContractTests(BookingFixtures, APITestCase):
+    def test_jwt_login(self):
+        response = self.client.post('/api/auth/login/', {
+            'username': self.user.username, 'password': self.password,
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(set(data), {'access', 'refresh', 'user'})
+        self.assertEqual(data['user'], {
+            'id': self.user.pk, 'username': self.user.username, 'role': 'MANAGER',
+            'shop_id': self.shop.pk, 'shop_name': self.shop.name, 'provider_id': self.provider.pk,
+        })
+        self.assertEqual(AccessToken(data['access'])['shop_id'], self.shop.pk)
+        self.assertEqual(RefreshToken(data['refresh'])['role'], 'MANAGER')
+
+    def test_public_daily_availability(self):
+        response = self.client.get(f'/api/providers/{self.provider.pk}/available_slots/', {
+            'shop_id': self.shop.pk, 'date': '2030-02-15',
+            'service_ids[]': [self.service.pk], 'addon_ids[]': [self.addon.pk],
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), [{'start_time': self.start, 'end_time': self.end}])
+
+    def test_public_monthly_availability(self):
+        with patch('booking.models.timezone.localdate', return_value=date(2030, 2, 15)):
+            response = self.client.get(f'/api/providers/{self.provider.pk}/month_availability/', {
+                'shop_id': self.shop.pk, 'year': 2030, 'month': 2,
+                'service_ids[]': [self.service.pk], 'addon_ids[]': [self.addon.pk],
+            })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        expected = {f'2030-02-{day:02}': 'PAST' for day in range(1, 15)}
+        expected['2030-02-15'] = 'AVAILABLE'
+        expected.update({f'2030-02-{day:02}': 'OFF' for day in range(16, 29)})
+        self.assertEqual(response.json(), {
+            'month_status': expected, 'first_available_date': '2030-02-15',
+        })
+
+    def test_public_booking_creation(self):
+        response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        appointment = Appointment.objects.get(pk=response.json()['id'])
+        self.assertEqual(response.json(), {
+            'id': appointment.pk, 'start_time': self.start, 'memo': 'Test note',
+            'status': 'PENDING', 'final_price': 1200,
+        })
+        self.assertEqual(appointment.end_time, parse_datetime(self.end))
+        self.assertEqual(appointment.customer.line_uid, 'U-new-customer')
+        self.assertEqual(list(appointment.services.all()), [self.service])
+        self.assertEqual(list(appointment.addons.all()), [self.addon])
+        self.notify.assert_called_once_with(appointment)
+
+    def test_admin_calendar(self):
+        appointment = self.make_appointment()
+        self.authenticate()
+        response = self.client.get('/api/admin/calendar/', {
+            'shop_id': self.shop.pk, 'provider_id': self.provider.pk,
+            'start_date': '2030-02-15', 'end_date': '2030-02-15',
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), [{
+            'id': appointment.pk, 'customer': self.customer_summary(appointment),
+            'services': [self.service_summary(self.service)], 'provider_name': self.provider.name,
+            'start_time': self.start, 'end_time': self.end, 'status': 'CONFIRMED',
+            'memo': 'Test note', 'addons': [self.service_summary(self.addon)],
+            'final_price': 1200,
+        }])
+
+    def test_admin_service_record_detail(self):
+        appointment = self.make_appointment()
+        record = ServiceRecord.objects.create(shop=self.shop, appointment=appointment, materials_note='Color A')
+        self.authenticate()
+        response = self.client.get(f'/api/admin/appointments-records/{appointment.pk}/', {
+            'shop_id': self.shop.pk,
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            'id': appointment.pk, 'customer': self.customer_summary(appointment),
+            'customer_name': 'Booked guest', 'line_display_name': 'Guest LINE',
+            'provider_name': self.provider.name,
+            'services': [self.full_service(self.service)], 'addons': [self.full_service(self.addon)],
+            'start_time': self.start, 'status': 'CONFIRMED', 'memo': 'Test note', 'final_price': 1200,
+            'record': {'id': record.pk, 'materials_note': 'Color A', 'image_url': None},
+        })
+
+    def test_admin_quote_detail(self):
+        appointment = self.make_appointment()
+        quote = AppointmentDesignQuote.objects.create(
+            shop=self.shop, appointment=appointment, deposit=100, discount=50,
+            subtotal=1200, total_amount=1050, formatted_receipt='Receipt',
+        )
+        item = AppointmentDesignItem.objects.create(
+            quote=quote, category=DesignPriceCategory.BASE, item_name='Manicure',
+            unit_price=Decimal('1200.00'),
+        )
+        self.authenticate()
+        response = self.client.get(f'/api/admin/appointments/{appointment.pk}/quote/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {
+            'id': quote.pk, 'appointment': appointment.pk, 'deposit': 100,
+            'discount': 50, 'subtotal': 1200, 'total_amount': 1050, 'formatted_receipt': 'Receipt',
+            'items': [{
+                'id': item.pk, 'category': 'BASE', 'item_name': 'Manicure',
+                'unit_price': 1200, 'quantity': 1, 'is_custom': False,
+            }],
+        })
+
+    @staticmethod
+    def customer_summary(appointment):
+        customer = appointment.customer
+        return {'id': customer.pk, 'name': 'Booked guest', 'line_display_name': 'Guest LINE', 'phone': '0900000000'}
+
+    @staticmethod
+    def service_summary(service):
+        return {
+            'id': service.pk, 'name': service.name, 'price': int(service.price),
+            'duration_minutes': service.duration_minutes,
+        }
+
+    def full_service(self, service):
+        return {
+            **self.service_summary(service), 'description': '', 'price_type': 'FIXED',
+            'is_addon': service.is_addon, 'category': service.category,
+        }
