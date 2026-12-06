@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Optional
 
 from django.db.models import QuerySet
@@ -36,14 +37,20 @@ class IsShopManager(BasePermission):
         return profile is not None and profile.role == UserRole.MANAGER
 
 
-class CanEditServiceRecord(IsShopStaff):
+class CanEditAppointmentWithRecord(IsShopStaff):
+    staff_fields = frozenset({'status', 'start_time', 'final_price', 'payment_method', 'record'})
+
     def has_object_permission(self, request: Request, view, appointment) -> bool:
         profile = request.user.profile
         if appointment.shop_id != profile.shop_id:
             return False
         if profile.role == UserRole.MANAGER:
             return True
-        return appointment.provider_id == profile.provider_id and set(request.data) <= {'record'}
+        return (
+            appointment.provider_id == profile.provider_id
+            and isinstance(request.data, Mapping)
+            and self.staff_fields.issuperset(request.data)
+        )
 
 
 class ShopAccessMixin:

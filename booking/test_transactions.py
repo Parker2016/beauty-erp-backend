@@ -15,12 +15,18 @@ from django.utils.dateparse import parse_datetime
 from rest_framework import status
 from rest_framework.test import APITestCase
 
+from accounts.models import UserProfile, UserRole
 from booking import services
 from booking.models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord, Shop
 from booking.test_contracts import BookingFixtures
 
 
 class BookingTransactionTests(BookingFixtures, APITestCase):
+    def authenticate_staff(self):
+        UserProfile.objects.filter(user_id=self.user.pk).update(role=UserRole.STAFF)
+        staff = User.objects.get(pk=self.user.pk)
+        self.client.force_authenticate(user=staff)
+
     def make_blocking_appointment(self, start: str, end: str, *, provider=None) -> Appointment:
         provider = provider or self.provider
         customer = Customer.objects.create(shop=self.shop, name='Second guest')
@@ -121,18 +127,58 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
     def test_cancelled_appointment_cannot_reoccupy_rebooked_slot(self):
         appointment = self.make_appointment()
         route = f'/api/admin/appointments-records/{appointment.pk}/'
-        self.authenticate()
+        self.authenticate_staff()
 
         cancelled = self.client.patch(route, {'status': 'CANCELLED'}, format='json')
         replacement = self.client.post('/api/appointments/', self.booking_payload(), format='json')
-        reactivated = self.client.patch(route, {'status': 'CONFIRMED'}, format='json')
+        with patch.object(Provider.objects, 'select_for_update', wraps=Provider.objects.select_for_update) as lock:
+            reactivated = self.client.patch(route, {'status': 'CONFIRMED'}, format='json')
 
         self.assertEqual(cancelled.status_code, status.HTTP_200_OK)
         self.assertEqual(replacement.status_code, status.HTTP_201_CREATED)
         self.assertEqual(reactivated.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn('start_time', reactivated.json())
+        lock.assert_called_once_with()
         appointment.refresh_from_db()
         self.assertEqual(appointment.status, 'CANCELLED')
+
+    def test_staff_reschedule_recomputes_duration_and_rolls_back_every_field_on_conflict(self):
+        appointment = self.make_appointment()
+        record = ServiceRecord.objects.create(
+            appointment=appointment, shop=self.shop,
+            materials_note='Before', image_url='https://example.test/before.jpg',
+        )
+        self.make_blocking_appointment('2030-02-15T14:00:00+08:00', '2030-02-15T15:00:00+08:00')
+        self.authenticate_staff()
+        route = f'/api/admin/appointments-records/{appointment.pk}/'
+        changes = {'status': 'PENDING', 'final_price': 1500, 'payment_method': 'TRANSFER',
+                   'record': {'materials_note': 'After'}}
+
+        conflict = self.client.patch(route, {**changes, 'start_time': '2030-02-15T13:00:00+08:00'}, format='json')
+        self.assertEqual(conflict.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('start_time', conflict.json())
+        appointment.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(appointment.status, 'CONFIRMED')
+        self.assertEqual(appointment.start_time, parse_datetime(self.start))
+        self.assertEqual(appointment.end_time, parse_datetime(self.end))
+        self.assertEqual(appointment.final_price, 1200)
+        self.assertIsNone(appointment.payment_method)
+        self.assertEqual(record.materials_note, 'Before')
+        self.assertEqual(record.image_url, 'https://example.test/before.jpg')
+
+        updated = self.client.patch(route, {**changes, 'start_time': '2030-02-15T12:30:00+08:00'}, format='json')
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+        appointment.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(appointment.end_time, parse_datetime('2030-02-15T14:00:00+08:00'))
+        self.assertEqual(record.materials_note, 'After')
+        self.assertEqual(record.image_url, 'https://example.test/before.jpg')
+
+        cleared = self.client.patch(route, {'record': {'image_url': None}}, format='json')
+        self.assertEqual(cleared.status_code, status.HTTP_200_OK)
+        self.assertEqual(cleared.json()['record']['materials_note'], 'After')
+        self.assertIsNone(cleared.json()['record']['image_url'])
 
     def test_public_creation_rolls_back_customer_appointment_and_both_m2m_relations(self):
         set_items = services._set_items
@@ -177,6 +223,7 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
             with self.assertRaisesMessage(RuntimeError, 'Failed after writing record'):
                 self.client.patch(f'/api/admin/appointments-records/{appointment.pk}/', {
                     'start_time': '2030-02-15T14:00:00+08:00', 'status': 'PENDING',
+                    'final_price': 1500, 'payment_method': 'CASH',
                     'service_ids': [replacement.pk], 'record': {'materials_note': 'After'},
                 }, format='json')
 
@@ -185,6 +232,8 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
         self.assertEqual(appointment.start_time, parse_datetime(self.start))
         self.assertEqual(appointment.end_time, parse_datetime(self.end))
         self.assertEqual(appointment.status, 'CONFIRMED')
+        self.assertEqual(appointment.final_price, 1200)
+        self.assertIsNone(appointment.payment_method)
         self.assertEqual(list(appointment.services.all()), [self.service])
         self.assertEqual(list(appointment.addons.all()), [self.addon])
         self.assertEqual(old_record.materials_note, 'Before')
@@ -216,18 +265,47 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
 
 @skipUnless(connection.vendor == 'postgresql', 'Requires PostgreSQL row locks')
 class PostgreSQLBookingLockTests(TransactionTestCase):
-    @patch('booking.availability.current_time', return_value=parse_datetime('2030-02-15T09:00:00+08:00'))
-    def test_competing_bookings_wait_on_provider_and_recheck_after_commit(self, _clock):
-        shop = Shop.objects.create(name='PostgreSQL test shop')
-        provider = Provider.objects.create(shop=shop, name='Stylist')
-        service = ServiceItem.objects.create(shop=shop, name='Manicure', duration_minutes=60, price=1000)
+    def setUp(self):
+        super().setUp()
+        clock = patch('booking.availability.current_time', return_value=parse_datetime('2030-02-15T09:00:00+08:00'))
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.shop = Shop.objects.create(name='PostgreSQL test shop')
+        self.provider = Provider.objects.create(shop=self.shop, name='Stylist')
+        self.service = ServiceItem.objects.create(shop=self.shop, name='Manicure', duration_minutes=60, price=1000)
         ProviderShift.objects.create(
-            provider=provider, date=date(2030, 2, 15), start_time=time(10), end_time=time(13),
+            provider=self.provider, date=date(2030, 2, 15), start_time=time(10), end_time=time(13),
         )
-        payload = {
-            'provider_id': provider.pk, 'service_ids': [service.pk],
+        self.payload = {
+            'provider_id': self.provider.pk, 'service_ids': [self.service.pk],
             'start_time': parse_datetime('2030-02-15T11:30:00+08:00'),
         }
+
+    def test_competing_bookings_wait_on_provider_and_recheck_after_commit(self):
+        def reserve_slot():
+            services.create_booking({**self.payload, 'line_uid': 'U-winner'})
+
+        self.assert_competing_booking_waits_and_rechecks(reserve_slot)
+        self.assertEqual(Appointment.objects.filter(provider=self.provider).count(), 1)
+        self.assertEqual(list(Customer.objects.values_list('line_uid', flat=True)), ['U-winner'])
+
+    def test_booking_waits_for_staff_reschedule_and_rechecks_after_commit(self):
+        appointment = services.create_booking({
+            **self.payload, 'line_uid': 'U-winner', 'start_time': parse_datetime('2030-02-15T10:00:00+08:00'),
+        })
+
+        def reserve_slot():
+            services.update_appointment_record(
+                appointment.pk, {'start_time': self.payload['start_time']},
+                shop_id=self.shop.pk, staff_provider_id=self.provider.pk,
+            )
+
+        self.assert_competing_booking_waits_and_rechecks(reserve_slot)
+        appointment.refresh_from_db()
+        self.assertEqual(appointment.start_time, self.payload['start_time'])
+        self.assertEqual(Appointment.objects.filter(provider=self.provider).count(), 1)
+
+    def assert_competing_booking_waits_and_rechecks(self, reserve_slot):
         competitor_pid = Queue()
 
         def book_on_separate_connection():
@@ -235,13 +313,13 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT pg_backend_pid()')
                     competitor_pid.put(cursor.fetchone()[0])
-                return services.create_booking({**payload, 'line_uid': 'U-competitor'})
+                return services.create_booking({**self.payload, 'line_uid': 'U-competitor'})
             finally:
                 connection.close()
 
         with ThreadPoolExecutor(max_workers=1) as worker:
             with transaction.atomic():
-                services.create_booking({**payload, 'line_uid': 'U-winner'})
+                reserve_slot()
                 competitor = worker.submit(book_on_separate_connection)
                 pid = competitor_pid.get(timeout=5)
                 with connection.cursor() as cursor:
@@ -259,6 +337,3 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
             with self.assertRaises(ValidationError) as error:
                 competitor.result(timeout=5)
             self.assertIn('start_time', error.exception.message_dict)
-
-        self.assertEqual(Appointment.objects.filter(provider=provider).count(), 1)
-        self.assertEqual(list(Customer.objects.values_list('line_uid', flat=True)), ['U-winner'])

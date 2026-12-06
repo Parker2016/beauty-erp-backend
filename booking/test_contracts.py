@@ -132,7 +132,9 @@ class BookingContractTests(BookingFixtures, APITestCase):
 
     def test_public_booking_creation(self):
         with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
+            response = self.client.post('/api/appointments/', {
+                **self.booking_payload(), 'payment_method': 'CASH',
+            }, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         appointment = Appointment.objects.get(pk=response.json()['id'])
@@ -141,6 +143,7 @@ class BookingContractTests(BookingFixtures, APITestCase):
             'status': 'PENDING', 'final_price': 1200,
         })
         self.assertEqual(appointment.end_time, parse_datetime(self.end))
+        self.assertIsNone(appointment.payment_method)
         self.assertEqual(appointment.customer.line_uid, 'U-new-customer')
         self.assertEqual(list(appointment.services.all()), [self.service])
         self.assertEqual(list(appointment.addons.all()), [self.addon])
@@ -160,7 +163,7 @@ class BookingContractTests(BookingFixtures, APITestCase):
             'services': [self.service_summary(self.service)], 'provider_name': self.provider.name,
             'start_time': self.start, 'end_time': self.end, 'status': 'CONFIRMED',
             'memo': 'Test note', 'addons': [self.service_summary(self.addon)],
-            'final_price': 1200,
+            'final_price': 1200, 'payment_method': None,
         }])
 
     def test_admin_service_record_detail(self):
@@ -173,13 +176,43 @@ class BookingContractTests(BookingFixtures, APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json(), {
-            'id': appointment.pk, 'customer': self.customer_summary(appointment),
+            'id': appointment.pk, 'shop_id': self.shop.pk, 'provider_id': self.provider.pk,
+            'customer': self.customer_summary(appointment),
             'customer_name': 'Booked guest', 'line_display_name': 'Guest LINE',
             'provider_name': self.provider.name,
             'services': [self.full_service(self.service)], 'addons': [self.full_service(self.addon)],
             'start_time': self.start, 'status': 'CONFIRMED', 'memo': 'Test note', 'final_price': 1200,
+            'payment_method': None,
             'record': {'id': record.pk, 'materials_note': 'Color A', 'image_url': None},
         })
+
+    def test_payment_method_can_be_set_and_cleared_on_existing_appointment(self):
+        appointment = self.make_appointment()
+        self.authenticate()
+        detail_path = f'/api/appointments/{appointment.pk}/'
+        edit_path = f'/api/admin/appointments-records/{appointment.pk}/'
+        for value in ('CASH', 'TRANSFER', None):
+            with self.subTest(value=value):
+                response = self.client.patch(edit_path, {'payment_method': value}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+                self.assertEqual(response.json()['payment_method'], value)
+                self.assertEqual(self.client.get(edit_path).json()['payment_method'], value)
+                self.assertEqual(self.client.get(detail_path).json(), {
+                    'id': appointment.pk, 'start_time': self.start, 'memo': 'Test note',
+                    'status': 'CONFIRMED', 'final_price': 1200, 'payment_method': value,
+                })
+                calendar = self.client.get('/api/admin/calendar/', {
+                    'start_date': '2030-02-15', 'end_date': '2030-02-15',
+                })
+                self.assertEqual(calendar.json()[0]['payment_method'], value)
+                appointment.refresh_from_db()
+                self.assertEqual(appointment.payment_method, value)
+
+        for value in ('', 'CARD'):
+            with self.subTest(value=value):
+                response = self.client.patch(edit_path, {'payment_method': value}, format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('payment_method', response.json())
 
     def test_admin_quote_detail(self):
         appointment = self.make_appointment()

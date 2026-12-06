@@ -8,13 +8,13 @@ from rest_framework.response import Response
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from accounts.models import UserRole
-from accounts.permissions import CanEditServiceRecord, ShopAccessMixin
+from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin
 from .availability import services_in_shop
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import delete_appointment
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
-    AppointmentCreateSerializer, 
+    AppointmentCreateSerializer, AppointmentDetailSerializer,
     AdminCalendarAppointmentSerializer, 
     AdminServiceItemSerializer, 
     AdminProviderOptionSerializer, 
@@ -208,6 +208,11 @@ class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     public_actions = {'create'}
     staff_actions = {'list', 'retrieve'}
 
+    def get_serializer_class(self):
+        if self.action == 'retrieve':
+            return AppointmentDetailSerializer
+        return super().get_serializer_class()
+
     def get_queryset(self):
         return self.for_current_shop(self.queryset, provider_field='provider_id')
 
@@ -300,7 +305,7 @@ class AdminAppointmentRecordViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action in {'update', 'partial_update'}:
-            return [CanEditServiceRecord()]
+            return [CanEditAppointmentWithRecord()]
         return super().get_permissions()
 
     def get_queryset(self):
@@ -317,7 +322,7 @@ class AdminAppointmentRecordViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
-        context['record_only'] = self.request.user.profile.role == UserRole.STAFF
+        context['staff_edit'] = self.request.user.profile.role == UserRole.STAFF
         return context
 
 class DesignPriceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):

@@ -54,9 +54,9 @@ class AppointmentAdmin(admin.ModelAdmin):
     form = AppointmentAdminForm
     list_display = (
         'id', 'customer', 'get_services', 'get_addons', 
-        'start_time', 'final_price', 'status', 'shop'
+        'start_time', 'final_price', 'payment_method', 'status', 'shop'
     )
-    list_filter = ('status', 'shop', 'start_time')
+    list_filter = ('status', 'payment_method', 'shop', 'start_time')
     search_fields = ('customer__name', 'customer__phone', 'id')
     raw_id_fields = ('customer', 'provider')
     filter_horizontal = ('services', 'addons')
