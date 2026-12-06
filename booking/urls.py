@@ -27,6 +27,7 @@ urlpatterns = [
          AppointmentDesignQuoteViewSet.as_view({
              'get': 'retrieve',
              'put': 'save_quote',
+             'patch': 'save_quote',
              'post': 'save_quote'
          }), 
          name='appointment-quote'),

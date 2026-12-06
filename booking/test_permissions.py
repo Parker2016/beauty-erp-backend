@@ -82,19 +82,21 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
             (f'{base}available_slots/', {**items, 'date': '2030-02-15'}),
             (f'{base}month_availability/', {**items, 'year': 2030, 'month': 2}),
         )
-        with patch('booking.models.timezone.localdate', return_value=date(2030, 2, 15)):
-            for path, params in routes:
-                with self.subTest(path=path):
-                    query = {**params, 'shop_id': self.shop.pk}
-                    anonymous = self.client.get(path, query)
-                    expired = self.client.get(path, query, **self.expired_header())
-                    self.assertEqual(anonymous.status_code, status.HTTP_200_OK)
-                    self.assertEqual(expired.status_code, status.HTTP_200_OK)
-                    self.assertEqual(expired.json(), anonymous.json())
+        for path, params in routes:
+            with self.subTest(path=path):
+                query = {**params, 'shop_id': self.shop.pk}
+                anonymous = self.client.get(path, query)
+                expired = self.client.get(path, query, **self.expired_header())
+                self.assertEqual(anonymous.status_code, status.HTTP_200_OK)
+                self.assertEqual(expired.status_code, status.HTTP_200_OK)
+                self.assertEqual(expired.json(), anonymous.json())
 
     def test_public_booking_creation_ignores_expired_jwt(self):
         for day, headers in ((16, {}), (17, self.expired_header())):
             with self.subTest(day=day):
+                ProviderShift.objects.create(
+                    provider=self.provider, date=date(2030, 2, day), start_time=time(10), end_time=time(13),
+                )
                 payload = self.booking_payload(line_uid=f'U-guest-{day}')
                 payload['start_time'] = f'2030-02-{day}T11:30:00+08:00'
                 response = self.client.post('/api/appointments/', payload, format='json', **headers)

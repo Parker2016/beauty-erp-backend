@@ -3,16 +3,17 @@ import datetime
 import logging
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from accounts.models import UserRole
 from accounts.permissions import CanEditServiceRecord, ShopAccessMixin
+from .availability import services_in_shop
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import delete_appointment
 from .serializers import (
-    ProviderSerializer, ProviderShiftSerializer,
+    ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
     AppointmentCreateSerializer, 
     AdminCalendarAppointmentSerializer, 
     AdminServiceItemSerializer, 
@@ -58,113 +59,72 @@ class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
         serializer = ServiceItemSerializer(services_queryset, many=True)
         return Response(serializer.data)
     
+    @staticmethod
+    def availability_ids(query) -> tuple[list, list]:
+        service_ids = query.getlist('service_ids[]') or query.getlist('service_ids')
+        if not service_ids and query.get('service_id'):
+            service_ids = [query['service_id']]
+        addon_ids = query.getlist('addon_ids[]') or query.getlist('addon_ids')
+        return service_ids, addon_ids
+
+    @staticmethod
+    def availability_items(
+        provider: Provider, raw_services: list, raw_addons: list, missing_service_error: str,
+    ) -> tuple[list[ServiceItem], list[ServiceItem]]:
+        try:
+            service_ids = {int(value) for value in raw_services}
+            addon_ids = {int(value) for value in raw_addons}
+        except ValueError as error:
+            raise ValueError('服務項目 ID 必須為數字') from error
+
+        shop_services = services_in_shop(provider.shop_id)
+        services = list(shop_services.filter(pk__in=service_ids, is_addon=False))
+        addons = list(shop_services.filter(pk__in=addon_ids, is_addon=True))
+        if len(services) != len(service_ids):
+            raise ValueError(missing_service_error)
+        if len(addons) != len(addon_ids):
+            raise ValueError('找不到指定的加購項目，或選擇的品項非加購項')
+        return services, addons
+
     @action(detail=True, methods=['get'], url_path='available_slots')
     def available_slots(self, request, pk=None):
-        """
-        URL 範例: GET /api/providers/{id}/available_slots/?date=2026-07-18&service_ids[]=1&service_ids[]=2&addon_ids[]=3
-        攔截前端帶來的日期、多選主服務與多選加購項 ID，丟入升級版防撞演算法計算
-        """
         provider = self.get_object()
         date_str = request.query_params.get('date')
-        
-        # 抓取多選主服務 ID 陣列，並相容舊版單一 service_id
-        raw_service_ids = request.query_params.getlist('service_ids[]') or request.query_params.getlist('service_ids')
-        if not raw_service_ids and request.query_params.get('service_id'):
-            raw_service_ids = [request.query_params.get('service_id')]
-
-        # 抓取加購項 ID 陣列
-        raw_addon_ids = request.query_params.getlist('addon_ids[]') or request.query_params.getlist('addon_ids')
-
-        # 1. 安全防禦：檢查主參數
-        if not date_str or not raw_service_ids:
-            return Response({"error": "請提供 date 與 service_ids 參數"}, status=400)
-
-        # 2. 安全防禦：轉換日期
+        raw_services, raw_addons = self.availability_ids(request.query_params)
+        if not date_str or not raw_services:
+            return Response({'error': '請提供 date 與 service_ids 參數'}, status=400)
         try:
             target_date = datetime.date.fromisoformat(date_str)
         except ValueError:
-            return Response({"error": "日期格式錯誤，請使用 YYYY-MM-DD"}, status=400)
-
-        # 💡 3. 安全轉型：轉為數字陣列，防止惡意字串引發 500 錯誤
+            return Response({'error': '日期格式錯誤，請使用 YYYY-MM-DD'}, status=400)
         try:
-            service_ids = [int(x) for x in raw_service_ids if str(x).isdigit()]
-            addon_ids = [int(x) for x in raw_addon_ids if str(x).isdigit()]
-        except ValueError:
-            return Response({"error": "服務項目 ID 必須為數字"}, status=400)
+            services, addons = self.availability_items(
+                provider, raw_services, raw_addons, '找不到指定的主服務項目，或選擇的品項屬於加購項',
+            )
+        except ValueError as error:
+            return Response({'error': str(error)}, status=400)
+        return Response(provider.get_available_slots(target_date, services, addons))
 
-        # 4. 撈出所有指定的主服務品項物件
-        services = ServiceItem.objects.filter(shop_id=provider.shop_id)
-        service_items = list(services.filter(id__in=service_ids, is_addon=False))
-        if not service_items:
-            return Response({"error": "找不到指定的主服務項目，或選擇的品項屬於加購項"}, status=400)
-
-        # 5. 撈出所有實體加購項物件
-        addon_items = []
-        if addon_ids:
-            addon_items = list(services.filter(id__in=addon_ids, is_addon=True))
-
-        # 6. 呼叫 Model 核心演算法 (傳入多選主服務列表 + 加購列表)
-        available_slots = provider.get_available_slots(target_date, service_items, addon_items)
-        
-        return Response(available_slots)
     @action(detail=True, methods=['get'], url_path='month_availability')
     def month_availability(self, request, pk=None):
-        """URL 範例: GET
-
-        /api/providers/{id}/month_availability/?year=2026&month=8&service_ids[]=1&service_ids[]=2&addon_ids[]=3
-        查詢整月每日空檔狀態 (AVAILABLE / FULL / OFF / PAST)
-        """
         provider = self.get_object()
         year = request.query_params.get('year')
         month = request.query_params.get('month')
-
-        # 抓取多選主服務 ID 與加購項 ID
-        raw_service_ids = request.query_params.getlist(
-            'service_ids[]'
-        ) or request.query_params.getlist('service_ids')
-        if not raw_service_ids and request.query_params.get('service_id'):
-            raw_service_ids = [request.query_params.get('service_id')]
-
-        raw_addon_ids = request.query_params.getlist(
-            'addon_ids[]'
-        ) or request.query_params.getlist('addon_ids')
-
-        # 1. 參數檢查
-        if not year or not month or not raw_service_ids:
-            return Response(
-                {'error': '請提供 year, month 與 service_ids 參數'}, status=400
-            )
-
+        raw_services, raw_addons = self.availability_ids(request.query_params)
+        if not year or not month or not raw_services:
+            return Response({'error': '請提供 year, month 與 service_ids 參數'}, status=400)
         try:
-            year = int(year)
-            month = int(month)
-            if not (1 <= month <= 12):
-                raise ValueError
+            first_day = datetime.date(int(year), int(month), 1)
         except ValueError:
             return Response({'error': '年份或月份格式錯誤'}, status=400)
-
-        # 2. 轉換服務 ID
         try:
-            service_ids = [int(x) for x in raw_service_ids if str(x).isdigit()]
-            addon_ids = [int(x) for x in raw_addon_ids if str(x).isdigit()]
-        except ValueError:
-            return Response({'error': '服務項目 ID 必須為數字'}, status=400)
+            services, addons = self.availability_items(
+                provider, raw_services, raw_addons, '找不到指定的主服務項目',
+            )
+        except ValueError as error:
+            return Response({'error': str(error)}, status=400)
+        return Response(provider.get_month_availability(first_day.year, first_day.month, services, addons))
 
-        # 3. 撈取服務品項物件
-        services = ServiceItem.objects.filter(shop_id=provider.shop_id)
-        service_items = list(services.filter(id__in=service_ids, is_addon=False))
-        if not service_items:
-            return Response({'error': '找不到指定的主服務項目'}, status=400)
-
-        addon_items = []
-        if addon_ids:
-            addon_items = list(services.filter(id__in=addon_ids, is_addon=True))
-
-        # 4. 呼叫 Model 方法取得整月狀態
-        data = provider.get_month_availability(
-            year, month, service_items, addon_items
-        )
-        return Response(data)
 
 class ProviderShiftViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     queryset = ProviderShift.objects.all()
@@ -192,84 +152,51 @@ class ProviderShiftViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='batch')
     def batch_save(self, request):
-        """
-        整月批次排班 / 多日批次排班端點（支援 bulk 高效能寫入）
-        """
-        data = request.data
-        provider_id = data.get('provider_id')
-        shifts_data = data.get('shifts', [])
-
+        provider_id = request.data.get('provider_id')
+        shifts_data = request.data.get('shifts')
         if not provider_id or not shifts_data:
-            return Response(
-                {"error": "請提供 provider_id 與 shifts 資料陣列"}, 
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({'error': '請提供 provider_id 與 shifts 資料陣列'}, status=400)
+        if not isinstance(shifts_data, list):
+            return Response({'error': 'shifts 必須為資料陣列。'}, status=400)
 
         provider = get_object_or_404(self.for_current_shop(Provider.objects.all()), id=provider_id)
-
+        date_field = self.get_serializer().fields['date']
+        incoming = {}
         try:
+            for shift in shifts_data:
+                if not isinstance(shift, dict):
+                    raise ValidationError('每筆排班必須為物件。')
+                shift_date = date_field.run_validation(shift.get('date'))
+                if shift_date in incoming:
+                    raise ValidationError(f'排班日期重複：{shift_date}')
+                incoming[shift_date] = shift
+
             with transaction.atomic():
-                # 1. 整理前端傳入的所有有效日期
-                valid_shifts = [s for s in shifts_data if s.get('date')]
-                incoming_dates = [s['date'] for s in valid_shifts]
-
-                # 2. 💡 一次性查詢已存在的班表（以 date 為 key 的 dictionary）
-                existing_shifts = ProviderShift.objects.filter(
-                    provider=provider, 
-                    date__in=incoming_dates
-                )
-                existing_map = {str(s.date): s for s in existing_shifts}
-
-                to_update_objs = []
-                to_create_objs = []
-
-                # 3. 記憶體中分流：要更新 vs 要新增
-                for shift_item in valid_shifts:
-                    date_str = str(shift_item.get('date'))
-                    is_off = shift_item.get('is_off', False)
-                    start_time = shift_item.get('start_time') if not is_off else None
-                    end_time = shift_item.get('end_time') if not is_off else None
-                    break_times = shift_item.get('break_times', []) if not is_off else []
-
-                    if date_str in existing_map:
-                        # 更新既有班表物件屬性
-                        db_shift = existing_map[date_str]
-                        db_shift.start_time = start_time
-                        db_shift.end_time = end_time
-                        db_shift.is_off = is_off
-                        db_shift.break_times = break_times
-                        to_update_objs.append(db_shift)
-                    else:
-                        # 準備新增的班表物件
-                        to_create_objs.append(
-                            ProviderShift(
-                                provider=provider,
-                                date=date_str,
-                                start_time=start_time,
-                                end_time=end_time,
-                                is_off=is_off,
-                                break_times=break_times
-                            )
-                        )
-
-                # 4. 💡 執行批次寫入（各 1 次 SQL）
-                if to_update_objs:
-                    ProviderShift.objects.bulk_update(
-                        to_update_objs,
-                        fields=['start_time', 'end_time', 'is_off', 'break_times']
+                existing = {
+                    shift.date: shift for shift in ProviderShift.objects.filter(provider=provider, date__in=incoming)
+                }
+                to_create, to_update = [], []
+                for shift_date, shift_data in incoming.items():
+                    instance = existing.get(shift_date)
+                    serializer = BatchProviderShiftSerializer(
+                        instance, data=shift_data, partial=instance is not None,
                     )
+                    serializer.is_valid(raise_exception=True)
+                    if instance is None:
+                        to_create.append(ProviderShift(provider=provider, **serializer.validated_data))
+                    else:
+                        for field, value in serializer.validated_data.items():
+                            setattr(instance, field, value)
+                        to_update.append(instance)
 
-                if to_create_objs:
-                    ProviderShift.objects.bulk_create(to_create_objs)
+                ProviderShift.objects.bulk_update(to_update, ['start_time', 'end_time', 'is_off', 'break_times'])
+                ProviderShift.objects.bulk_create(to_create)
+        except ValidationError as error:
+            return Response({'error': f'排班資料格式錯誤：{error.detail}'}, status=400)
 
-            return Response({"message": "排班資料批次儲存成功"}, status=status.HTTP_200_OK)
+        return Response({'message': '排班資料批次儲存成功'}, status=status.HTTP_200_OK)
 
-        except Exception as e:
-            return Response(
-                {"error": f"排班儲存失敗: {str(e)}"}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-        
+
 class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """預約訂單視圖 (大堂經理)
 
@@ -503,8 +430,10 @@ class AppointmentDesignQuoteViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     staff_actions = {'retrieve', 'save_quote'}
 
-    def get_appointment(self, appointment_id: int) -> Appointment:
+    def get_appointment(self, appointment_id: int, *, for_update: bool = False) -> Appointment:
         appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
+        if for_update:
+            appointments = appointments.select_for_update()
         return get_object_or_404(appointments, id=appointment_id)
 
     def retrieve(self, request, appointment_id=None):
@@ -522,30 +451,13 @@ class AppointmentDesignQuoteViewSet(ShopAccessMixin, viewsets.ViewSet):
             # 如果這張單還沒有結帳紀錄，回傳 404 或空資料讓前端初始化
             return Response({"detail": "尚無結帳紀錄", "has_quote": False}, status=status.HTTP_404_NOT_FOUND)
 
+    @transaction.atomic
     def save_quote(self, request, appointment_id=None):
-        """
-        新增或覆寫結帳快照 (使用 PUT 或 POST 皆可)
-        PUT /api/admin/appointments/{appointment_id}/quote/
-        """
-        appointment = self.get_appointment(appointment_id)
-        
-        # 檢查是否已有快照
-        if hasattr(appointment, 'design_quote'):
-            # 更新現有快照
-            serializer = AppointmentDesignQuoteSerializer(
-                appointment.design_quote, 
-                data=request.data, 
-                partial=True
-            )
-        else:
-            # 建立新快照，並透過 context 把 appointment 傳進 Serializer
-            serializer = AppointmentDesignQuoteSerializer(
-                data=request.data, 
-                context={'appointment': appointment}
-            )
-
-        if serializer.is_valid():
-            serializer.save(shop=appointment.shop)
-            return Response(serializer.data, status=status.HTTP_200_OK)
-        
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        appointment = self.get_appointment(appointment_id, for_update=True)
+        quote = AppointmentDesignQuote.objects.select_for_update().filter(appointment=appointment).first()
+        serializer = AppointmentDesignQuoteSerializer(
+            quote, data=request.data, partial=quote is not None, context={'appointment': appointment},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(shop_id=appointment.shop_id)
+        return Response(serializer.data, status=status.HTTP_200_OK)

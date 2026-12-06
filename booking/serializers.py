@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
+from .availability import breaks_within_shift, parse_break_times
 from .models import (
     Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
     DesignPriceItem, Provider, ProviderShift, ServiceItem, ServiceRecord,
@@ -302,43 +303,31 @@ class AppointmentDesignQuoteSerializer(serializers.ModelSerializer):
         read_only_fields = ['appointment']
 
     def update(self, instance, validated_data):
-        """
-        處理覆寫/更新結帳快照 (Update)
-        """
-        # 1. 將 items 陣列從驗證資料中抽離出來
-        items_data = validated_data.pop('items', [])
-
-        # 2. 更新主表 Quote 的基本欄位 (金額、明細文字)
+        items_data = validated_data.pop('items', None)
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         instance.save()
 
-        # 3. 處理快證明細：先清空舊的明細，再重新建立新的 (Snapshot 特性)
-        instance.items.all().delete()
-        for item_data in items_data:
-            AppointmentDesignItem.objects.create(quote=instance, **item_data)
-
+        if items_data is not None:
+            instance.items.all().delete()
+            self.create_items(instance, items_data)
         return instance
 
     def create(self, validated_data):
-        """
-        處理首次建立結帳快照 (Create)
-        """
         items_data = validated_data.pop('items', [])
-        # 從 context 取得綁定的預約單 (View 裡面會傳入)
         appointment = self.context['appointment']
-        
         quote = AppointmentDesignQuote.objects.create(
-            appointment=appointment, 
-            shop=appointment.shop,
+            appointment=appointment,
             **validated_data
         )
-        
-        # 建立明細
-        for item_data in items_data:
-            AppointmentDesignItem.objects.create(quote=quote, **item_data)
-            
+        self.create_items(quote, items_data)
         return quote
+
+    @staticmethod
+    def create_items(quote: AppointmentDesignQuote, items_data: list[dict]) -> None:
+        AppointmentDesignItem.objects.bulk_create([
+            AppointmentDesignItem(quote=quote, **item_data) for item_data in items_data
+        ])
 
 class ProviderShiftSerializer(serializers.ModelSerializer):
     """
@@ -355,30 +344,32 @@ class ProviderShiftSerializer(serializers.ModelSerializer):
         return provider
 
     def validate(self, data):
-        """
-        防呆驗證：
-        1. 如果不是公休，上班時間必須早於下班時間。
-        2. 檢查 break_times 格式是否合法。
-        """
-        is_off = data.get('is_off', False)
-        start_time = data.get('start_time')
-        end_time = data.get('end_time')
-        break_times = data.get('break_times', [])
+        is_off = data.get('is_off', getattr(self.instance, 'is_off', False))
+        if is_off:
+            if 'break_times' in data:
+                try:
+                    parse_break_times(data['break_times'])
+                except ValueError as error:
+                    raise serializers.ValidationError(str(error)) from error
+            data.update(start_time=None, end_time=None, break_times=[])
+            return data
 
-        if not is_off:
-            if not start_time or not end_time:
-                raise serializers.ValidationError("上班日必須填寫完整的上班與下班時間。")
-            if start_time >= end_time:
-                raise serializers.ValidationError("上班時間必須早於下班時間。")
-            
-            # 💡 驗證自訂休息時段格式
-            if isinstance(break_times, list):
-                for b in break_times:
-                    b_start = b.get('start')
-                    b_end = b.get('end')
-                    if b_start and b_end and b_start >= b_end:
-                        raise serializers.ValidationError("休息時段的開始時間必須早於結束時間。")
-            else:
-                raise serializers.ValidationError("break_times 必須為陣列格式。")
-        
+        start_time = data.get('start_time', getattr(self.instance, 'start_time', None))
+        end_time = data.get('end_time', getattr(self.instance, 'end_time', None))
+        break_times = data.get('break_times', getattr(self.instance, 'break_times', []))
+        if not start_time or not end_time:
+            raise serializers.ValidationError('上班日必須填寫完整的上班與下班時間。')
+        if start_time >= end_time:
+            raise serializers.ValidationError('上班時間必須早於下班時間。')
+        try:
+            breaks_within_shift(break_times, start_time, end_time)
+        except ValueError as error:
+            raise serializers.ValidationError(str(error)) from error
         return data
+
+
+class BatchProviderShiftSerializer(ProviderShiftSerializer):
+    class Meta(ProviderShiftSerializer.Meta):
+        # The view resolves the provider and checks dates for the whole batch.
+        read_only_fields = ('id', 'provider')
+        validators = []

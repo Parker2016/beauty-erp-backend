@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Iterable, Optional, Sequence
 
 from django.core.exceptions import ValidationError
@@ -6,10 +6,13 @@ from django.db import transaction
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
+from .availability import (
+    OCCUPIED_STATUSES, occupied_appointments, service_duration, services_in_shop,
+    validate_bookable_window,
+)
 from .models import Appointment, Customer, Provider, ServiceItem, ServiceRecord
 
 
-OCCUPIED_STATUSES = ('PENDING', 'CONFIRMED')
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
 
 
@@ -38,10 +41,7 @@ def _check_overlap(
 ) -> None:
     if status not in OCCUPIED_STATUSES:
         return
-    occupied = Appointment.objects.filter(
-        provider_id=provider_id, start_time__lt=end_time, end_time__gt=start_time,
-        status__in=OCCUPIED_STATUSES,
-    )
+    occupied = occupied_appointments(provider_id, start_time, end_time)
     if appointment_id is not None:
         occupied = occupied.exclude(pk=appointment_id)
     if occupied.exists():
@@ -49,13 +49,12 @@ def _check_overlap(
 
 
 def _end_time(start_time: datetime, services: Iterable[ServiceItem], addons: Iterable[ServiceItem]) -> datetime:
-    minutes = sum(item.duration_minutes for item in services) + sum(item.duration_minutes for item in addons)
-    return start_time + timedelta(minutes=minutes)
+    return start_time + service_duration(services, addons)
 
 
 def _booking_items(data: dict, shop_id: int, *, protect_shop: bool) -> dict:
     items = {}
-    shop_services = ServiceItem.objects.filter(shop_id=shop_id)
+    shop_services = services_in_shop(shop_id)
     if protect_shop:
         requested_ids = set(data.get('service_ids', [])) | set(data.get('addon_ids', []))
         if shop_services.filter(pk__in=requested_ids).count() != len(requested_ids):
@@ -130,6 +129,7 @@ def create_booking(data: dict) -> Appointment:
     addons = items.get('addons', [])
     start_time = data['start_time']
     end_time = _end_time(start_time, services, addons)
+    validate_bookable_window(provider, start_time, end_time)
     _check_overlap(provider.pk, start_time, end_time, 'PENDING')
 
     customer = _save_customer(provider.shop_id, data)

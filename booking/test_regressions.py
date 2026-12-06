@@ -1,4 +1,3 @@
-from unittest import expectedFailure
 from unittest.mock import patch
 
 from rest_framework import status
@@ -59,7 +58,6 @@ class BookingRegressionTests(BookingFixtures, APITestCase):
         self.assertFalse(Appointment.objects.exists())
         self.assertFalse(Customer.objects.filter(shop=self.shop, line_uid=payload['line_uid']).exists())
 
-    @expectedFailure
     def test_first_quote_save_creates_quote_for_appointment_shop(self):
         appointment = self.make_appointment()
         self.authenticate()

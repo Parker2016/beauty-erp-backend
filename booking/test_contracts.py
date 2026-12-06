@@ -45,6 +45,9 @@ class BookingFixtures:
 
     def setUp(self):
         super().setUp()
+        clock = patch('booking.availability.current_time', return_value=parse_datetime('2030-02-15T09:00:00+08:00'))
+        self.availability_clock = clock.start()
+        self.addCleanup(clock.stop)
         notification = patch('booking.views.notify_new_appointment_to_group', return_value=True)
         self.notify = notification.start()
         self.addCleanup(notification.stop)
@@ -114,11 +117,10 @@ class BookingContractTests(BookingFixtures, APITestCase):
         self.assertEqual(response.json(), [{'start_time': self.start, 'end_time': self.end}])
 
     def test_public_monthly_availability(self):
-        with patch('booking.models.timezone.localdate', return_value=date(2030, 2, 15)):
-            response = self.client.get(f'/api/providers/{self.provider.pk}/month_availability/', {
-                'shop_id': self.shop.pk, 'year': 2030, 'month': 2,
-                'service_ids[]': [self.service.pk], 'addon_ids[]': [self.addon.pk],
-            })
+        response = self.client.get(f'/api/providers/{self.provider.pk}/month_availability/', {
+            'shop_id': self.shop.pk, 'year': 2030, 'month': 2,
+            'service_ids[]': [self.service.pk], 'addon_ids[]': [self.addon.pk],
+        })
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         expected = {f'2030-02-{day:02}': 'PAST' for day in range(1, 15)}

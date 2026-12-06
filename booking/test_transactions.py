@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, time
 from queue import Queue
 from time import monotonic, sleep
 from unittest import skipUnless
@@ -15,7 +16,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from booking import services
-from booking.models import Appointment, Customer, Provider, ServiceItem, ServiceRecord, Shop
+from booking.models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord, Shop
 from booking.test_contracts import BookingFixtures
 
 
@@ -215,10 +216,14 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
 
 @skipUnless(connection.vendor == 'postgresql', 'Requires PostgreSQL row locks')
 class PostgreSQLBookingLockTests(TransactionTestCase):
-    def test_competing_bookings_wait_on_provider_and_recheck_after_commit(self):
+    @patch('booking.availability.current_time', return_value=parse_datetime('2030-02-15T09:00:00+08:00'))
+    def test_competing_bookings_wait_on_provider_and_recheck_after_commit(self, _clock):
         shop = Shop.objects.create(name='PostgreSQL test shop')
         provider = Provider.objects.create(shop=shop, name='Stylist')
         service = ServiceItem.objects.create(shop=shop, name='Manicure', duration_minutes=60, price=1000)
+        ProviderShift.objects.create(
+            provider=provider, date=date(2030, 2, 15), start_time=time(10), end_time=time(13),
+        )
         payload = {
             'provider_id': provider.pk, 'service_ids': [service.pk],
             'start_time': parse_datetime('2030-02-15T11:30:00+08:00'),
