@@ -221,25 +221,18 @@ class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
         delete_appointment(instance.pk, shop_id=self.request.user.profile.shop_id)
 
     def perform_create(self, serializer):
-        # 1. 寫入資料庫並取得 appointment 實例
         appointment = serializer.save()
 
-        # 2. 呼叫服務推播 Flex 卡片至 LINE 工作群組
-        try:
-            success = notify_new_appointment_to_group(appointment)
-            if success:
-                logger.info(
-                    f'✅ 預約單 #{appointment.id} 成功發送 LINE 群組推播'
-                )
-            else:
+        def send_notification() -> None:
+            try:
+                if not notify_new_appointment_to_group(appointment):
+                    logger.warning('LINE 推播未成功，預約 ID=%s', appointment.pk)
+            except Exception as error:
                 logger.warning(
-                    f'⚠️ 預約單 #{appointment.id} 發送 LINE 群組推播失敗（請確認 Log）'
+                    'LINE 推播異常，預約 ID=%s，錯誤類型=%s', appointment.pk, type(error).__name__,
                 )
-        except Exception as e:
-            # 保護機制：推播即便爆掉也不中斷顧客預約成功流程
-            logger.error(
-                f'❌ LINE 群組通知執行異常 (預約單 #{appointment.id}): {str(e)}'
-            )
+
+        transaction.on_commit(send_notification, using=appointment._state.db)
 
 class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
@@ -259,7 +252,10 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
             return Response({"error": "請提供 start_date 與 end_date"}, status=400)
 
         appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
-        queryset = appointments.for_shop_calendar(shop_id, start_date, end_date, provider_id)
+        try:
+            queryset = appointments.for_shop_calendar(shop_id, start_date, end_date, provider_id)
+        except ValueError as error:
+            return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
         serializer = AdminCalendarAppointmentSerializer(queryset, many=True)
         return Response(serializer.data)
 

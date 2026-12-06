@@ -99,7 +99,8 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
                 )
                 payload = self.booking_payload(line_uid=f'U-guest-{day}')
                 payload['start_time'] = f'2030-02-{day}T11:30:00+08:00'
-                response = self.client.post('/api/appointments/', payload, format='json', **headers)
+                with self.captureOnCommitCallbacks(execute=True):
+                    response = self.client.post('/api/appointments/', payload, format='json', **headers)
                 self.assertEqual(response.status_code, status.HTTP_201_CREATED)
                 self.assertEqual(response.json()['start_time'], payload['start_time'])
         self.assertEqual(self.notify.call_count, 2)

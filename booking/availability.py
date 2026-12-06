@@ -168,11 +168,19 @@ def month_availability(
     # The first opening and last closing bound the bulk query, including cross-midnight appointments.
     occupied = list(occupied_appointments(
         provider.pk, working[0].start, working[-1].end,
-    ).values_list('start_time', 'end_time'))
+    ).order_by('start_time').values_list('start_time', 'end_time'))
 
     first_available = None
+    next_occupied = 0
+    day_occupied = []
     for window in working:
-        day_occupied = [interval for interval in occupied if _overlaps(window.start, window.end, interval)]
+        # Drop expired intervals and advance only through bookings that could overlap this window.
+        day_occupied = [interval for interval in day_occupied if interval[1] > window.start]
+        while next_occupied < len(occupied) and occupied[next_occupied][0] < window.end:
+            interval = occupied[next_occupied]
+            if interval[1] > window.start:
+                day_occupied.append(interval)
+            next_occupied += 1
         day_slots = _slots(window, duration, now, day_occupied)
         has_slot = next(day_slots, None) is not None
         day = window.start.date().isoformat()

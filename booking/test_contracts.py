@@ -131,7 +131,8 @@ class BookingContractTests(BookingFixtures, APITestCase):
         })
 
     def test_public_booking_creation(self):
-        response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         appointment = Appointment.objects.get(pk=response.json()['id'])

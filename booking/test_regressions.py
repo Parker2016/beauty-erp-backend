@@ -36,8 +36,9 @@ class BookingRegressionTests(BookingFixtures, APITestCase):
                 )
             return perform_create(view, serializer)
 
-        with patch.object(AppointmentViewSet, 'perform_create', autospec=True, side_effect=interleave):
-            response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
+        with self.captureOnCommitCallbacks(execute=True):
+            with patch.object(AppointmentViewSet, 'perform_create', autospec=True, side_effect=interleave):
+                response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
 
         self.assertEqual(Appointment.objects.filter(provider=self.provider).count(), 1)
         self.assertCountEqual(

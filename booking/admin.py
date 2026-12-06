@@ -1,5 +1,6 @@
 from django import forms
 from django.contrib import admin
+from django.db.models import QuerySet
 from import_export import resources
 from import_export.admin import ImportExportModelAdmin
 from .models import (
@@ -59,6 +60,9 @@ class AppointmentAdmin(admin.ModelAdmin):
     search_fields = ('customer__name', 'customer__phone', 'id')
     raw_id_fields = ('customer', 'provider')
     filter_horizontal = ('services', 'addons')
+
+    def get_queryset(self, request) -> QuerySet:
+        return super().get_queryset(request).select_related('customer', 'shop').prefetch_related('services', 'addons')
 
     def get_services(self, obj):
         services = obj.services.all()

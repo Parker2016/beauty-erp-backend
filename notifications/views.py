@@ -1,43 +1,58 @@
-# notifications/views.py
+import base64
+import hmac
 import json
 import logging
-from django.http import HttpResponse
+
+from django.conf import settings
+from django.http import HttpRequest, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 
+
 logger = logging.getLogger(__name__)
+LOGGED_EVENT_TYPES = {
+    'message', 'unsend', 'follow', 'unfollow', 'join', 'leave', 'memberJoined',
+    'memberLeft', 'postback', 'videoPlayComplete', 'beacon', 'accountLink',
+}
+
 
 @csrf_exempt
-def line_webhook(request):
-    """
-    寬容模式 Webhook：
-    1. 支援所有 Method (GET, POST, OPTIONS, HEAD)，保證 Verify 必過
-    2. 印出收到的 Method 與 Body 供排查
-    """
-    # 💡 印出請求細節到 Render Log
-    print(f"\n[LINE Webhook] 收到請求 Method: {request.method}", flush=True)
-
-    # 如果是 GET / HEAD (瀏覽器測試或轉址)
+def line_webhook(request: HttpRequest) -> HttpResponse:
     if request.method != 'POST':
-        return HttpResponse("LINE Webhook OK", status=200)
+        return HttpResponse('LINE Webhook OK')
 
-    body = request.body.decode('utf-8')
-    print(f"[LINE Webhook] 收到 Body: {body}", flush=True)
+    secret = getattr(settings, 'LINE_CHANNEL_SECRET', '')
+    if not secret:
+        logger.warning('LINE Webhook 拒絕：未設定 Channel Secret')
+        return HttpResponse('LINE webhook is not configured', status=403)
 
-    # 解析事件並抓取 Group ID / User ID
+    signature = request.headers.get('X-Line-Signature')
+    if not signature:
+        logger.warning('LINE Webhook 拒絕：缺少簽章')
+        return HttpResponse('Missing LINE signature', status=400)
+
+    body = request.body
+    expected = base64.b64encode(hmac.digest(secret.encode('utf-8'), body, 'sha256'))
+    if not hmac.compare_digest(expected, signature.encode('utf-8')):
+        logger.warning('LINE Webhook 拒絕：簽章不符')
+        return HttpResponse('Invalid LINE signature', status=403)
+
     try:
-        if body:
-            payload = json.loads(body)
-            events = payload.get('events', [])
-            for event in events:
-                source = event.get('source', {})
-                print(f"👉 事件類型: {event.get('type')}, 來源類型: {source.get('type')}", flush=True)
-                
-                if 'groupId' in source:
-                    print(f"🎉🎉🎉 抓到 Group ID: {source['groupId']}", flush=True)
-                elif 'userId' in source:
-                    print(f"👤 抓到 User ID: {source['userId']}", flush=True)
-    except Exception as e:
-        print(f"解析 JSON 失敗: {e}", flush=True)
+        payload = json.loads(body.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning('LINE Webhook 拒絕：無效的 JSON')
+        return HttpResponse('Invalid LINE webhook payload', status=400)
 
-    # 永遠回傳 200 給 LINE
-    return HttpResponse("OK", status=200)
+    events = payload.get('events') if isinstance(payload, dict) else None
+    if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+        logger.warning('LINE Webhook 拒絕：無效的事件資料')
+        return HttpResponse('Invalid LINE webhook payload', status=400)
+
+    event_types = set()
+    for event in events:
+        event_type = event.get('type')
+        if isinstance(event_type, str) and event_type in LOGGED_EVENT_TYPES:
+            event_types.add(event_type)
+        else:
+            event_types.add('other')
+    logger.info('LINE Webhook 已驗證，事件數=%d，事件類型=%s', len(events), ','.join(sorted(event_types)))
+    return HttpResponse('OK')
