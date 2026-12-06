@@ -149,8 +149,9 @@ def _update_appointment(
     start_time = changes.get('start_time', appointment.start_time)
     status = changes.get('status', appointment.status)
     schedule_changed = bool(items) or start_time != appointment.start_time or provider_id != appointment.provider_id
+    reoccupying = status in OCCUPIED_STATUSES and appointment.status not in OCCUPIED_STATUSES
     end_time = appointment.end_time
-    if schedule_changed:
+    if schedule_changed or reoccupying:
         services = items['services'] if 'services' in items else list(appointment.services.all())
         addons = items['addons'] if 'addons' in items else list(appointment.addons.all())
         if items or services or addons:
@@ -161,7 +162,6 @@ def _update_appointment(
             changes['final_price'] = _estimate_price(services, addons)
         changes['end_time'] = end_time
 
-    if schedule_changed or (status in OCCUPIED_STATUSES and appointment.status not in OCCUPIED_STATUSES):
         _check_overlap(provider_id, start_time, end_time, status, appointment_id=appointment.pk)
 
     if changes:
@@ -189,25 +189,31 @@ def update_booking(appointment_id: int, data: dict, *, shop_id: int) -> Appointm
 
 @transaction.atomic
 def update_appointment_record(
-    appointment_id: int, data: dict, *, shop_id: int, record_provider_id: Optional[int] = None,
+    appointment_id: int, data: dict, *, shop_id: int, staff_provider_id: Optional[int] = None,
+    partial_record: bool = False,
 ) -> Appointment:
-    appointment = _get_appointment_for_update(appointment_id, shop_id=shop_id, provider_id=record_provider_id)
-    if record_provider_id is None:
-        _lock_providers(appointment.provider_id)
-        changes = {field: data[field] for field in ('status', 'start_time', 'memo', 'final_price') if field in data}
-        items = {}
+    appointment = _get_appointment_for_update(appointment_id, shop_id=shop_id, provider_id=staff_provider_id)
+    editable_fields = ('status', 'start_time', 'final_price', 'payment_method')
+    items = {}
+    if staff_provider_id is None:
+        editable_fields += ('memo',)
         if 'services' in data:
             items['services'] = list({service.pk: service for service in data['services']}.values())
-        _update_appointment(appointment, changes, items)
+    changes = {field: data[field] for field in editable_fields if field in data}
+    if items or changes.keys() & {'start_time', 'status'}:
+        if not _lock_providers(appointment.provider_id, shop_id=shop_id):
+            raise Http404
+    _update_appointment(appointment, changes, items)
 
     record_data = data.get('record')
     if record_data is not None:
+        defaults = {'shop_id': appointment.shop_id}
+        defaults.update({
+            field: record_data.get(field, '') for field in ('materials_note', 'image_url')
+            if not partial_record or field in record_data
+        })
         record, _ = ServiceRecord.objects.update_or_create(
-            appointment=appointment, defaults={
-                'shop_id': appointment.shop_id,
-                'materials_note': record_data.get('materials_note', ''),
-                'image_url': record_data.get('image_url', ''),
-            },
+            appointment=appointment, defaults=defaults,
         )
         appointment.record = record
     return appointment

@@ -136,6 +136,7 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
             ('post', '/api/providers/'),
             ('patch', f'/api/providers/{self.provider.pk}/'),
             ('delete', f'/api/appointments/{self.own_appointment.pk}/'),
+            ('patch', f'/api/appointments/{self.own_appointment.pk}/'),
             ('post', '/api/admin/shifts/'),
             ('patch', f'/api/admin/shifts/{self.own_shift.pk}/'),
             ('post', '/api/admin/shifts/batch/'),
@@ -234,7 +235,7 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(path).status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_staff_can_edit_only_own_service_record(self):
+    def test_staff_can_update_five_fields_on_own_appointment(self):
         self.authenticate_staff()
         path = f'/api/admin/appointments-records/{self.own_appointment.pk}/'
         record = ServiceRecord.objects.create(
@@ -247,17 +248,47 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
                 }, format='json')
                 self.assertEqual(response.status_code, status.HTTP_200_OK)
                 self.assertEqual(response.json()['record']['materials_note'], note)
-        forbidden = self.client.patch(path, {'final_price': 1}, format='json')
-        self.assertEqual(forbidden.status_code, status.HTTP_403_FORBIDDEN)
-        missing = self.client.patch(f'/api/admin/appointments-records/{self.coworker_appointment.pk}/', {
-            'record': {'materials_note': 'Denied'},
+        updated = self.client.patch(path, {
+            'status': 'PENDING', 'start_time': '2030-02-15T12:00:00+08:00',
+            'final_price': 0, 'payment_method': 'CASH', 'record': {'materials_note': 'Allowed'},
         }, format='json')
-        self.assertEqual(missing.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
         record.refresh_from_db()
         self.own_appointment.refresh_from_db()
-        self.assertEqual(record.materials_note, 'After PATCH')
+        self.assertEqual(record.materials_note, 'Allowed')
+        self.assertEqual(self.own_appointment.status, 'PENDING')
+        self.assertEqual(self.own_appointment.start_time, parse_datetime('2030-02-15T12:00:00+08:00'))
+        self.assertEqual(self.own_appointment.end_time, parse_datetime('2030-02-15T13:30:00+08:00'))
+        self.assertEqual(self.own_appointment.final_price, 0)
+        self.assertEqual(self.own_appointment.payment_method, 'CASH')
+
+    def test_staff_write_rejects_mixed_fields_and_appointments_outside_scope(self):
+        self.authenticate_staff()
+        path = f'/api/admin/appointments-records/{self.own_appointment.pk}/'
+        allowed = {'status': 'CANCELLED', 'final_price': 1, 'payment_method': 'TRANSFER',
+                   'record': {'materials_note': 'Denied'}}
+        for field, value in {'provider_id': self.coworker.pk, 'memo': 'Denied',
+                             'shop_id': self.other_shop.pk, 'service_ids': [self.service.pk]}.items():
+            for method in ('put', 'patch'):
+                with self.subTest(field=field, method=method):
+                    response = getattr(self.client, method)(path, {**allowed, field: value}, format='json')
+                    self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        for appointment in (self.coworker_appointment, self.other_appointment):
+            with self.subTest(appointment=appointment.pk):
+                outside_path = f'/api/admin/appointments-records/{appointment.pk}/'
+                self.assertEqual(self.client.get(outside_path).status_code, status.HTTP_404_NOT_FOUND)
+                self.assertEqual(self.client.patch(outside_path, allowed, format='json').status_code,
+                                 status.HTTP_404_NOT_FOUND)
+                appointment.refresh_from_db()
+                self.assertEqual(appointment.status, 'CONFIRMED')
+
+        self.own_appointment.refresh_from_db()
+        self.assertEqual(self.own_appointment.status, 'CONFIRMED')
+        self.assertEqual(self.own_appointment.provider_id, self.provider.pk)
         self.assertEqual(self.own_appointment.final_price, 100)
-        self.assertEqual(self.own_appointment.end_time, parse_datetime(self.end))
+        self.assertIsNone(self.own_appointment.payment_method)
+        self.assertFalse(ServiceRecord.objects.exists())
 
     def test_staff_reads_design_prices_and_updates_own_existing_quote(self):
         self.authenticate_staff()

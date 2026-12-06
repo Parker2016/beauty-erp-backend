@@ -93,6 +93,12 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         )
 
 
+class AppointmentDetailSerializer(AppointmentCreateSerializer):
+    class Meta(AppointmentCreateSerializer.Meta):
+        fields = [*AppointmentCreateSerializer.Meta.fields, 'payment_method']
+        read_only_fields = [*AppointmentCreateSerializer.Meta.read_only_fields, 'payment_method']
+
+
 class AdminCalendarCustomerSerializer(serializers.ModelSerializer):
     """管理端專用：客人基本資料"""
     class Meta:
@@ -119,7 +125,7 @@ class AdminCalendarAppointmentSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'customer', 'services', 'provider_name',
             'start_time', 'end_time', 'status', 'memo',
-            'addons', 'final_price'
+            'addons', 'final_price', 'payment_method'
         ]
 
 class AdminProviderOptionSerializer(serializers.ModelSerializer):
@@ -205,6 +211,11 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
     業主後台專用：預約狀態、多選主服務與施作紀錄的「一對一/多對多聯合寫入」序列化器 (完全體對齊版)
     """
     record = AdminServiceRecordSerializer(required=False, allow_null=True)
+    shop_id = serializers.IntegerField(read_only=True)
+    provider_id = serializers.IntegerField(read_only=True)
+    payment_method = serializers.ChoiceField(
+        choices=Appointment.PaymentMethod.choices, required=False, allow_null=True,
+    )
     
     # 💡 1. 補齊：嵌套 customer 物件 (包含 id, name, phone)，讓 Modal 能顯示顧客電話
     customer = AdminCalendarCustomerSerializer(read_only=True)
@@ -231,7 +242,7 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
         model = Appointment
         # 💡 全面對齊 AdminCalendarAppointmentSerializer 所需的所有完整欄位
         fields = [
-            'id', 
+            'id', 'shop_id', 'provider_id',
             'customer',        # 包含 name, phone 的顧客物件
             'customer_name',   # 平鋪版顧客姓名 (備用相容)
             'line_display_name', # LINE 暱稱
@@ -243,12 +254,13 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             'status',          # 預約狀態
             'memo',            # 客戶留言備註
             'final_price',     # 現場結帳實收金額
+            'payment_method',  # 收款方式
             'record'           # 1:1 施作紀錄 (色號、款式照片)
         ]
 
     def get_fields(self):
         fields = super().get_fields()
-        if self.context.get('record_only'):
+        if self.context.get('staff_edit'):
             fields['start_time'].required = False
         return fields
 
@@ -265,7 +277,8 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
         profile = self.context['request'].user.profile
         return _write_appointment(
             update_appointment_record, instance.pk, validated_data, shop_id=profile.shop_id,
-            record_provider_id=profile.provider_id if self.context.get('record_only') else None,
+            staff_provider_id=profile.provider_id if self.context.get('staff_edit') else None,
+            partial_record=self.partial,
         )
 
 

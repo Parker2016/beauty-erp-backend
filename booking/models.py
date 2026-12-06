@@ -109,6 +109,10 @@ class ServiceItem(models.Model):
 
 class Appointment(models.Model):
     """預約訂單模型"""
+    class PaymentMethod(models.TextChoices):
+        CASH = 'CASH', '現金'
+        TRANSFER = 'TRANSFER', '匯款'
+
     STATUS_CHOICES = [
         ('PENDING', '待確認'),
         ('CONFIRMED', '已確認'),
@@ -127,6 +131,10 @@ class Appointment(models.Model):
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='PENDING', verbose_name="預約狀態")
     
     final_price = models.IntegerField(null=True, blank=True, verbose_name="實際收費")
+    payment_method = models.CharField(
+        max_length=8, choices=PaymentMethod.choices, null=True, blank=True,
+        default=None, verbose_name="收款方式",
+    )
     memo = models.TextField(blank=True, verbose_name="客戶備註")
     
     created_at = models.DateTimeField(auto_now_add=True)

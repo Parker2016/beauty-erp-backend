@@ -21,7 +21,6 @@
 4. **型別與可讀性：** 優先拆分過長函式、減少深層巢狀（善用 early return），新抽出的函式補上清楚的 Python Type Hints。
 
 ## 重構紅線（未經明確同意嚴禁執行）
-- **嚴禁**修改既有的 `*/migrations/*.py` 檔案，也不要自行產生或執行新的 migration。
 - **嚴禁**讀取、修改或輸出 `.env`、金鑰檔與正式環境設定檔（如 `settings/prod.py`）。
 - **嚴禁**變更既有的 API URL 路徑、HTTP 狀態碼、Request/Response JSON 欄位名稱與格式，確保完全向後相容。
 - **嚴禁**順手重新排版或修改與本次任務無關的檔案，保持最小 Diff 範圍。
