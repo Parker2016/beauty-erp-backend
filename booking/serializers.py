@@ -1,4 +1,7 @@
+from typing import Optional
+
 from rest_framework import serializers
+from rest_framework.exceptions import NotFound
 from django.utils import timezone
 import datetime
 from .models import Shop, Customer, Provider, ProviderShift, ServiceItem, Appointment, ServiceRecord, DesignPriceItem, AppointmentDesignQuote, AppointmentDesignItem
@@ -70,15 +73,25 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
 
     def validate(self, data):
         # 1. 驗證美甲師是否存在
+        providers = Provider.objects.all()
+        if 'shop_id' in self.context:
+            providers = providers.filter(shop_id=self.context['shop_id'])
         try:
-            provider = Provider.objects.get(id=data["provider_id"])
+            provider = providers.get(id=data["provider_id"])
         except Provider.DoesNotExist:
+            if 'shop_id' in self.context:
+                raise NotFound()
             raise serializers.ValidationError(
                 {"provider_id": "傳入的美甲師 ID 不存在。"}
             )
 
         shop = provider.shop
         data["shop"] = shop
+        shop_services = ServiceItem.objects.filter(shop=shop)
+        if 'shop_id' in self.context:
+            requested_ids = set(data.get('service_ids', [])) | set(data.get('addon_ids', []))
+            if shop_services.filter(pk__in=requested_ids).count() != len(requested_ids):
+                raise NotFound()
 
         # 2. 💡 升級版會員自動識別與智慧綁定邏輯 (Upsert)
         line_uid = data.get("line_uid")
@@ -132,13 +145,13 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         if not service_ids:
             raise serializers.ValidationError({"service_ids": "請至少選擇一項主服務項目。"})
 
-        services = list(ServiceItem.objects.filter(id__in=service_ids, is_addon=False))
+        services = list(shop_services.filter(id__in=service_ids, is_addon=False))
         if len(services) != len(service_ids):
             raise serializers.ValidationError({"service_ids": "部分主服務項目不存在或為加購品項。"})
 
         # 4. 驗證加購項目
         addon_ids = data.get('addon_ids', [])
-        addon_items = list(ServiceItem.objects.filter(id__in=addon_ids, is_addon=True))
+        addon_items = list(shop_services.filter(id__in=addon_ids, is_addon=True))
         if len(addon_items) != len(addon_ids):
             raise serializers.ValidationError({"addon_ids": "部分加購項目不存在或非合法加購品項。"})
 
@@ -256,6 +269,13 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id']
 
+    def validate_provider_ids(self, provider_ids):
+        shop_id = self.context['request'].user.profile.shop_id
+        found_ids = Provider.objects.filter(shop_id=shop_id, id__in=provider_ids)
+        if found_ids.count() != len(set(provider_ids)):
+            raise NotFound()
+        return provider_ids
+
     def create(self, validated_data):
         # 1. 剝離出多對多的美甲師 ID 陣列
         provider_ids = validated_data.pop('provider_ids', [])
@@ -340,9 +360,25 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             'record'           # 1:1 施作紀錄 (色號、款式照片)
         ]
 
+    def get_fields(self):
+        fields = super().get_fields()
+        if self.context.get('record_only'):
+            fields['start_time'].required = False
+        return fields
+
+    def validate_service_ids(self, services):
+        shop_id = self.context['request'].user.profile.shop_id
+        if any(service.shop_id != shop_id for service in services):
+            raise NotFound()
+        return services
+
     def update(self, instance, validated_data):
         services_data = validated_data.pop('services', None)
         record_data = validated_data.pop('record', None)
+
+        if self.context.get('record_only'):
+            self.save_record(instance, record_data)
+            return instance
 
         # 1. 更新基本欄位
         instance.status = validated_data.get(
@@ -375,8 +411,13 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
         instance.sync_end_time()
 
         # 4. 處理施作紀錄
+        self.save_record(instance, record_data)
+        return instance
+
+    @staticmethod
+    def save_record(instance: Appointment, record_data: Optional[dict]) -> None:
         if record_data is not None:
-            ServiceRecord.objects.update_or_create(
+            record, _ = ServiceRecord.objects.update_or_create(
                 appointment=instance,
                 defaults={
                     'shop': instance.shop,
@@ -390,8 +431,7 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
                     )
                 }
             )
-
-        return instance
+            instance.record = record
 
 # ==========================================
 # 1. 價目表模板管理 (Shop Settings)
@@ -473,6 +513,11 @@ class ProviderShiftSerializer(serializers.ModelSerializer):
         model = ProviderShift
         fields = ['id', 'provider', 'date', 'start_time', 'end_time', 'is_off', 'break_times']
         read_only_fields = ['id']
+
+    def validate_provider(self, provider):
+        if provider.shop_id != self.context['request'].user.profile.shop_id:
+            raise NotFound()
+        return provider
 
     def validate(self, data):
         """

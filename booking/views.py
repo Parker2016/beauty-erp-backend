@@ -1,12 +1,15 @@
 # booking/views.py
 import datetime
 import logging
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound
 from rest_framework.response import Response
 from django.db import transaction
 from django.shortcuts import get_object_or_404
-from .models import Shop, Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
+from accounts.models import UserRole
+from accounts.permissions import CanEditServiceRecord, ShopAccessMixin
+from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer,
     AppointmentCreateSerializer, 
@@ -21,25 +24,25 @@ from notifications.services.line_service import notify_new_appointment_to_group
 
 logger = logging.getLogger(__name__)
 
-class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 ModelViewSet 才能接收 POST/PATCH/DELETE
+class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
     人員視圖 (大堂經理)
     負責前台選單與後台 CRUD：列出人員、新增/編輯/刪除人員、綁定服務與空檔計算
     """
     queryset = Provider.objects.all().order_by('id')
     serializer_class = ProviderSerializer
+    public_actions = {'list', 'retrieve', 'services', 'available_slots', 'month_availability'}
 
     def get_queryset(self):
-        """
-        💡 核心修正：依照前端帶入的 shop_id 進行多租戶網域隔離（預設 1）
-        """
-        shop_id = self.request.query_params.get('shop_id', 1)
-        return Provider.objects.filter(shop_id=shop_id).order_by('id')
+        if self.action in self.public_actions:
+            return self.queryset.filter(shop_id=self.request.query_params.get('shop_id', 1))
+        return self.for_current_shop(self.queryset)
     
     def perform_create(self, serializer):
-        # 💡 2. 核心修正：新增人員時，自動幫忙綁定預設店鋪 (shop_id=1)
-        shop_id = self.request.data.get('shop_id', 1)
-        serializer.save(shop_id=shop_id)
+        serializer.save(shop_id=self.request.user.profile.shop_id)
+
+    def perform_update(self, serializer):
+        serializer.save(shop_id=self.request.user.profile.shop_id)
 
     @action(detail=True, methods=['get'], url_path='services')
     def services(self, request, pk=None):
@@ -49,13 +52,7 @@ class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 Mo
         """
         provider = self.get_object()
         
-        # 安全防禦：自動相容各種 ORM 多對多反向關聯名稱
-        if hasattr(provider, 'provided_services'):
-            services_queryset = provider.provided_services.all()
-        elif hasattr(provider, 'services'):
-            services_queryset = provider.services.all()
-        else:
-            services_queryset = provider.serviceitem_set.all()
+        services_queryset = provider.provided_services.filter(shop_id=provider.shop_id)
         
         serializer = ServiceItemSerializer(services_queryset, many=True)
         return Response(serializer.data)
@@ -95,14 +92,15 @@ class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 Mo
             return Response({"error": "服務項目 ID 必須為數字"}, status=400)
 
         # 4. 撈出所有指定的主服務品項物件
-        service_items = list(ServiceItem.objects.filter(id__in=service_ids, is_addon=False))
+        services = ServiceItem.objects.filter(shop_id=provider.shop_id)
+        service_items = list(services.filter(id__in=service_ids, is_addon=False))
         if not service_items:
             return Response({"error": "找不到指定的主服務項目，或選擇的品項屬於加購項"}, status=400)
 
         # 5. 撈出所有實體加購項物件
         addon_items = []
         if addon_ids:
-            addon_items = list(ServiceItem.objects.filter(id__in=addon_ids, is_addon=True))
+            addon_items = list(services.filter(id__in=addon_ids, is_addon=True))
 
         # 6. 呼叫 Model 核心演算法 (傳入多選主服務列表 + 加購列表)
         available_slots = provider.get_available_slots(target_date, service_items, addon_items)
@@ -152,17 +150,14 @@ class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 Mo
             return Response({'error': '服務項目 ID 必須為數字'}, status=400)
 
         # 3. 撈取服務品項物件
-        service_items = list(
-            ServiceItem.objects.filter(id__in=service_ids, is_addon=False)
-        )
+        services = ServiceItem.objects.filter(shop_id=provider.shop_id)
+        service_items = list(services.filter(id__in=service_ids, is_addon=False))
         if not service_items:
             return Response({'error': '找不到指定的主服務項目'}, status=400)
 
         addon_items = []
         if addon_ids:
-            addon_items = list(
-                ServiceItem.objects.filter(id__in=addon_ids, is_addon=True)
-            )
+            addon_items = list(services.filter(id__in=addon_ids, is_addon=True))
 
         # 4. 呼叫 Model 方法取得整月狀態
         data = provider.get_month_availability(
@@ -170,12 +165,15 @@ class ProviderViewSet(viewsets.ModelViewSet): # 💡 1. 核心修正：改為 Mo
         )
         return Response(data)
 
-class ProviderShiftViewSet(viewsets.ModelViewSet):
+class ProviderShiftViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     queryset = ProviderShift.objects.all()
     serializer_class = ProviderShiftSerializer
+    staff_actions = {'list', 'retrieve'}
 
     def get_queryset(self):
-        queryset = ProviderShift.objects.all()
+        queryset = self.for_current_shop(
+            self.queryset, shop_field='provider__shop_id', provider_field='provider_id'
+        )
         provider_id = self.request.query_params.get('provider_id')
         start_date = self.request.query_params.get('start_date')
         end_date = self.request.query_params.get('end_date')
@@ -206,7 +204,7 @@ class ProviderShiftViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        provider = get_object_or_404(Provider, id=provider_id)
+        provider = get_object_or_404(self.for_current_shop(Provider.objects.all()), id=provider_id)
 
         try:
             with transaction.atomic():
@@ -271,19 +269,25 @@ class ProviderShiftViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
         
-class AppointmentViewSet(viewsets.ModelViewSet):
+class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """預約訂單視圖 (大堂經理)
 
     負責接收前端的預約請求。
     """
 
     queryset = Appointment.objects.all()
-    permission_classes = [permissions.AllowAny]
+    serializer_class = AppointmentCreateSerializer
+    public_actions = {'create'}
+    staff_actions = {'list', 'retrieve'}
 
-    def get_serializer_class(self):
-        if self.action in ['create', 'update', 'partial_update']:
-            return AppointmentCreateSerializer
-        return AppointmentCreateSerializer
+    def get_queryset(self):
+        return self.for_current_shop(self.queryset, provider_field='provider_id')
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        if self.action in {'update', 'partial_update'}:
+            context['shop_id'] = self.request.user.profile.shop_id
+        return context
 
     def perform_create(self, serializer):
         # 1. 寫入資料庫並取得 appointment 實例
@@ -306,100 +310,99 @@ class AppointmentViewSet(viewsets.ModelViewSet):
                 f'❌ LINE 群組通知執行異常 (預約單 #{appointment.id}): {str(e)}'
             )
 
-class MerchantAdminViewSet(viewsets.ViewSet):
+class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     業主管理後台核心 API
     """
+    staff_actions = {'calendar_appointments', 'dashboard_stats'}
 
     @action(detail=False, methods=['get'], url_path='calendar')
     def calendar_appointments(self, request):
         """1. 行事曆區間資料"""
         start_date = request.query_params.get('start_date')
         end_date = request.query_params.get('end_date')
-        shop_id = request.query_params.get('shop_id', 1)
+        shop_id = request.user.profile.shop_id
         provider_id = request.query_params.get('provider_id') # 💡 抓取選定的美甲師 ID
 
         if not start_date or not end_date:
             return Response({"error": "請提供 start_date 與 end_date"}, status=400)
 
-        queryset = Appointment.objects.for_shop_calendar(shop_id, start_date, end_date, provider_id)
+        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
+        queryset = appointments.for_shop_calendar(shop_id, start_date, end_date, provider_id)
         serializer = AdminCalendarAppointmentSerializer(queryset, many=True)
         return Response(serializer.data)
 
     @action(detail=False, methods=['get'], url_path='stats')
     def dashboard_stats(self, request):
         """2. 看板營收指標"""
-        shop_id = request.query_params.get('shop_id', 1)
+        shop_id = request.user.profile.shop_id
         provider_id = request.query_params.get('provider_id') # 💡 抓取選定的美甲師 ID
         
-        stats_data = Appointment.objects.get_dashboard_stats(shop_id, provider_id)
+        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
+        stats_data = appointments.get_dashboard_stats(shop_id, provider_id)
         return Response(stats_data)
 
 
-class AdminServiceItemViewSet(viewsets.ModelViewSet):
+class AdminServiceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
     業主後台專用：服務品項系統 CRUD（網域隔離）
     """
     serializer_class = AdminServiceItemSerializer
     
     def get_queryset(self):
-        shop_id = self.request.query_params.get('shop_id', 1) 
-        return ServiceItem.objects.filter(shop_id=shop_id)\
+        return self.for_current_shop(ServiceItem.objects.all())\
             .prefetch_related('providers')\
             .order_by('is_addon', 'category', '-id')
 
     def perform_create(self, serializer):
-        shop_id = self.request.query_params.get('shop_id', 1)
-        serializer.save(shop_id=shop_id)
+        serializer.save(shop_id=self.request.user.profile.shop_id)
 
     @action(detail=False, methods=['get'], url_path='provider_options')
     def provider_options(self, request):
-        shop_id = request.query_params.get('shop_id', 1)
-        queryset = Provider.objects.filter(shop_id=shop_id).order_by('id')
+        queryset = self.for_current_shop(Provider.objects.all()).order_by('id')
         serializer = AdminProviderOptionSerializer(queryset, many=True)
         return Response(serializer.data)
 
 
-class AdminAppointmentRecordViewSet(viewsets.ModelViewSet):
+class AdminAppointmentRecordViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
     業主後台專用：預約單與一對一美甲紀錄 (CRUD)
     """
     serializer_class = AdminAppointmentWithRecordSerializer
-    permission_classes = [permissions.AllowAny]
+    staff_actions = {'list', 'retrieve'}
+
+    def get_permissions(self):
+        if self.action in {'update', 'partial_update'}:
+            return [CanEditServiceRecord()]
+        return super().get_permissions()
 
     def get_queryset(self):
-        """
-        嚴格多租戶網域隔離 ＋ 高效能預加載 (已修正 M2M 多對多崩潰 Bug)
-        """
-        shop_id = self.request.query_params.get('shop_id', 1)
-        
-        # 💡 關鍵修正：將 'service' 移除，對多對多欄位 (services, addons) 改用 prefetch_related
-        return Appointment.objects.filter(shop_id=shop_id)\
+        return self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')\
             .select_related('customer', 'provider')\
             .prefetch_related('services', 'addons', 'record')\
             .order_by('-id')
 
     def perform_create(self, serializer):
-        # 💡 新增預約單時，從 request 取得 shop_id（預設 1）並綁定
-        shop_id = self.request.data.get('shop_id', 1)
-        serializer.save(shop_id=shop_id)
+        serializer.save(shop_id=self.request.user.profile.shop_id)
 
-class DesignPriceItemViewSet(viewsets.ModelViewSet):
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['record_only'] = self.request.user.profile.role == UserRole.STAFF
+        return context
+
+class DesignPriceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
     美甲店設計款菜單維護 API
     GET, POST, PUT, DELETE /api/admin/design-prices/
     """
     serializer_class = DesignPriceItemSerializer
+    staff_actions = {'list', 'retrieve'}
 
     def get_queryset(self):
-        # 依照前端帶入的 shop_id 進行過濾 (預設 1)
-        shop_id = self.request.query_params.get('shop_id', 1)
-        return DesignPriceItem.objects.filter(shop_id=shop_id).order_by('category', 'sort_order')
+        return self.for_current_shop(DesignPriceItem.objects.all()).order_by('category', 'sort_order')
 
     def perform_create(self, serializer):
-        # 新增時自動綁定店舖
-        shop_id = self.request.query_params.get('shop_id', 1)
-        serializer.save(shop_id=shop_id)
+        serializer.save(shop_id=self.request.user.profile.shop_id)
 
     # =========================================================================
     # 💡 最佳化：對應前端 batchUpdateDesignPrices 的極速批次處理端點
@@ -408,19 +411,25 @@ class DesignPriceItemViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['post'], url_path='batch')
     def batch_update(self, request):
         data = request.data
-        shop_id = data.get('shop_id', 1)
         deleted_ids = data.get('deleted_ids', [])
         items_data = data.get('items', [])
 
-        shop = get_object_or_404(Shop, id=shop_id)
+        shop_id = request.user.profile.shop_id
+        price_items = self.get_queryset()
 
         try:
             with transaction.atomic():
+                update_ids = {int(item['id']) for item in items_data if item.get('id')}
+                requested_ids = update_ids | {int(item_id) for item_id in deleted_ids}
+                found_ids = set(price_items.filter(pk__in=requested_ids).values_list('pk', flat=True))
+                if requested_ids != found_ids:
+                    raise NotFound()
+
                 # -------------------------------------------------------------
                 # 1. 批次刪除 (僅 1 次 SQL)
                 # -------------------------------------------------------------
                 if deleted_ids:
-                    DesignPriceItem.objects.filter(shop=shop, id__in=deleted_ids).delete()
+                    price_items.filter(id__in=deleted_ids).delete()
 
                 # 分離「要更新」與「要新增」的資料
                 update_items_data = [i for i in items_data if i.get('id')]
@@ -430,13 +439,12 @@ class DesignPriceItemViewSet(viewsets.ModelViewSet):
                 # 2. 批次更新 (僅 1 次 SELECT + 1 次 bulk_update SQL)
                 # -------------------------------------------------------------
                 if update_items_data:
-                    update_ids = [i['id'] for i in update_items_data]
                     # 💡 in_bulk 一口氣撈出所有要修改的紀錄 (字典格式: {id: obj})
-                    existing_map = DesignPriceItem.objects.filter(shop=shop, id__in=update_ids).in_bulk()
+                    existing_map = price_items.in_bulk(update_ids)
                     
                     to_update_objs = []
                     for item in update_items_data:
-                        db_item = existing_map.get(item['id'])
+                        db_item = existing_map.get(int(item['id']))
                         if db_item:
                             # 只在記憶體中修改屬性，絕對不呼叫 db_item.save()！
                             db_item.category = item.get('category', db_item.category)
@@ -459,7 +467,7 @@ class DesignPriceItemViewSet(viewsets.ModelViewSet):
                 if create_items_data:
                     to_create_objs = [
                         DesignPriceItem(
-                            shop=shop,
+                            shop_id=shop_id,
                             category=item.get('category'),
                             name=item.get('name'),
                             price=item.get('price', 0),
@@ -475,22 +483,29 @@ class DesignPriceItemViewSet(viewsets.ModelViewSet):
 
             return Response({'message': '批次更新成功'}, status=status.HTTP_200_OK)
 
+        except NotFound:
+            raise
         except Exception as e:
             return Response({'error': f'批次更新失敗: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
-class AppointmentDesignQuoteViewSet(viewsets.ViewSet):
+class AppointmentDesignQuoteViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     單一預約單的結帳快照 API 
     因為這與 Appointment 是一對一，用自訂 ViewSet 處理 Retrieve 與 Save 會更乾淨。
     """
+    staff_actions = {'retrieve', 'save_quote'}
+
+    def get_appointment(self, appointment_id: int) -> Appointment:
+        appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
+        return get_object_or_404(appointments, id=appointment_id)
 
     def retrieve(self, request, appointment_id=None):
         """
         取得特定預約單的結帳快照
         GET /api/admin/appointments/{appointment_id}/quote/
         """
-        appointment = get_object_or_404(Appointment, id=appointment_id)
+        appointment = self.get_appointment(appointment_id)
         
         try:
             quote = appointment.design_quote
@@ -505,7 +520,7 @@ class AppointmentDesignQuoteViewSet(viewsets.ViewSet):
         新增或覆寫結帳快照 (使用 PUT 或 POST 皆可)
         PUT /api/admin/appointments/{appointment_id}/quote/
         """
-        appointment = get_object_or_404(Appointment, id=appointment_id)
+        appointment = self.get_appointment(appointment_id)
         
         # 檢查是否已有快照
         if hasattr(appointment, 'design_quote'):

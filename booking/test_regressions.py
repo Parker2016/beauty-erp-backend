@@ -10,7 +10,6 @@ from booking.views import AppointmentViewSet
 
 
 class BookingRegressionTests(BookingFixtures, APITestCase):
-    @expectedFailure
     def test_manager_cannot_read_another_shops_appointment_records(self):
         other_shop = Shop.objects.create(name='Other shop')
         other_provider = Provider.objects.create(shop=other_shop, name='Other stylist')

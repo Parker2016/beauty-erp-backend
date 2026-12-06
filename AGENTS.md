@@ -10,11 +10,9 @@
 - 虛擬環境與套件管理：<.venv/bin/python>
 
 ## 常用驗證指令
-修改程式碼後，請優先使用專案的虛擬環境執行以下指令驗證：
-- 系統檢查：`python manage.py check`
-- 執行測試：
-  - Django 內建：`python manage.py test <app_name>`
-- 檢查是否意外觸發 Model 異動：`python manage.py makemigrations --check --dry-run`
+- 系統檢查：`venv/bin/python -B manage.py check --settings=core.settings_test`
+- 執行測試：`venv/bin/python -B manage.py test booking accounts notifications --settings=core.settings_test --verbosity=2`
+- 檢查 Model 異動：`venv/bin/python -B manage.py makemigrations --check --dry-run`
 
 ## Django 重構原則
 1. **職責分離：** 將複雜商業邏輯從 `views.py` 或 `serializers.py` 抽離至獨立的 `services.py`，保持 View 精簡。
