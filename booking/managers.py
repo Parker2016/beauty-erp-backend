@@ -5,7 +5,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo
 
 from django.db import models
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, Prefetch, Q, Sum
 from django.utils import timezone
 
 
@@ -56,6 +56,19 @@ class AppointmentQuerySet(models.QuerySet):
         return self.in_date_range(start, end).select_related(
             'customer', 'provider',
         ).prefetch_related('services', 'addons').order_by('start_time')
+
+    def for_export(self, start: date, end: date, *, shop_id: int) -> 'AppointmentQuerySet':
+        from .models import AppointmentDesignItem, ServiceItem
+
+        items = ServiceItem.objects.filter(shop_id=shop_id).order_by('pk')
+        quote_items = AppointmentDesignItem.objects.filter(quote__shop_id=shop_id).order_by('pk')
+        return self.in_date_range(start, end).filter(
+            shop_id=shop_id, customer__shop_id=shop_id, provider__shop_id=shop_id,
+        ).select_related('shop', 'customer', 'provider', 'record', 'design_quote').prefetch_related(
+            Prefetch('services', queryset=items),
+            Prefetch('addons', queryset=items),
+            Prefetch('design_quote__items', queryset=quote_items),
+        ).order_by('start_time', 'pk')
 
     def get_dashboard_stats(self, today: date) -> dict:
         """沿用今日、本週及本月指標，供未改用區間統計的呼叫端使用。"""
