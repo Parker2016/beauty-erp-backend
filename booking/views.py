@@ -20,7 +20,7 @@ from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appoin
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import (
-    ShiftWriteError, build_dashboard_period, delete_appointment, delete_provider_shift,
+    ShiftWriteError, build_dashboard_period, delete_appointment, delete_provider_shift, reorder_service_items,
     save_provider_shift, save_provider_shift_batch,
 )
 from .serializers import (
@@ -30,7 +30,7 @@ from .serializers import (
     AdminServiceItemSerializer, 
     AdminProviderOptionSerializer, 
     AdminAppointmentWithRecordSerializer,
-    ServiceItemSerializer,
+    ProviderServiceItemSerializer, ServiceReorderItemSerializer, ServiceReorderSerializer,
     DesignPriceItemSerializer, AppointmentDesignQuoteSerializer
 )
 from notifications.services.line_service import notify_new_appointment_to_group
@@ -65,9 +65,9 @@ class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
         """
         provider = self.get_object()
         
-        services_queryset = provider.provided_services.filter(shop_id=provider.shop_id)
+        services_queryset = provider.provided_services.filter(shop_id=provider.shop_id).order_by('sort_order', 'id')
         
-        serializer = ServiceItemSerializer(services_queryset, many=True)
+        serializer = ProviderServiceItemSerializer(services_queryset, many=True)
         return Response(serializer.data)
     
     @staticmethod
@@ -379,10 +379,18 @@ class AdminServiceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         return self.for_current_shop(ServiceItem.objects.all())\
             .prefetch_related('providers')\
-            .order_by('is_addon', 'category', '-id')
+            .order_by('sort_order', 'id')
 
     def perform_create(self, serializer):
         serializer.save(shop_id=self.request.user.profile.shop_id)
+
+    @action(detail=False, methods=['post'])
+    def reorder(self, request: Request) -> Response:
+        serializer = ServiceReorderSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        orders = {item['id']: item['sort_order'] for item in serializer.validated_data['items']}
+        updated = reorder_service_items(orders, shop_id=request.user.profile.shop_id)
+        return Response({'items': ServiceReorderItemSerializer(updated, many=True).data})
 
     @action(detail=False, methods=['get'], url_path='provider_options')
     def provider_options(self, request):

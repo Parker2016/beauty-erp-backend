@@ -1,8 +1,15 @@
+from typing import Optional
+
 from django import forms
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.db.models import QuerySet
+from django.http import HttpRequest
+from django.shortcuts import get_object_or_404
 from import_export import resources
 from import_export.admin import ImportExportModelAdmin
+from accounts.models import UserRole
 from .models import (
     Shop, Customer, Provider, ServiceItem, Appointment, ServiceRecord,
     DesignPriceItem, AppointmentDesignQuote, AppointmentDesignItem
@@ -24,10 +31,88 @@ class ProviderAdmin(admin.ModelAdmin):
 
 @admin.register(ServiceItem)
 class ServiceItemAdmin(admin.ModelAdmin):
-    list_display = ('id', 'name', 'price', 'price_type', 'duration_minutes', 'is_addon', 'shop')
+    list_display = ('id', 'name', 'price', 'price_type', 'duration_minutes', 'is_addon', 'sort_order', 'shop')
+    list_editable = ('sort_order',)
+    ordering = ('sort_order', 'id')
     list_filter = ('shop', 'is_addon', 'price_type')
     search_fields = ('name',)
     filter_horizontal = ('providers',)
+
+    @staticmethod
+    def _manager_shop_id(request: HttpRequest) -> Optional[int]:
+        profile = getattr(request.user, 'profile', None)
+        return profile.shop_id if profile and profile.role == UserRole.MANAGER else None
+
+    def _has_shop_access(self, request: HttpRequest, obj: Optional[ServiceItem] = None) -> bool:
+        if request.user.is_superuser:
+            return True
+        shop_id = self._manager_shop_id(request)
+        return shop_id is not None and (obj is None or obj.shop_id == shop_id)
+
+    def get_queryset(self, request: HttpRequest) -> QuerySet:
+        queryset = super().get_queryset(request)
+        if request.user.is_superuser:
+            return queryset
+        return queryset.filter(shop_id=self._manager_shop_id(request))
+
+    def has_module_permission(self, request):
+        return self._has_shop_access(request) and super().has_module_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        return self._has_shop_access(request, obj) and super().has_view_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return self._has_shop_access(request) and super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        return self._has_shop_access(request, obj) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return self._has_shop_access(request, obj) and super().has_delete_permission(request, obj)
+
+    def get_list_filter(self, request):
+        filters = super().get_list_filter(request)
+        return filters if request.user.is_superuser else tuple(field for field in filters if field != 'shop')
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'shop' and not request.user.is_superuser:
+            shop_id = self._manager_shop_id(request)
+            kwargs['queryset'] = Shop.objects.filter(pk=shop_id)
+            kwargs['initial'] = shop_id
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        if db_field.name == 'providers' and not request.user.is_superuser:
+            kwargs['queryset'] = Provider.objects.filter(shop_id=self._manager_shop_id(request))
+        return super().formfield_for_manytomany(db_field, request, **kwargs)
+
+    @transaction.atomic
+    def changelist_view(self, request, extra_context=None):
+        if request.method == 'POST' and '_save' in request.POST and self.has_change_permission(request):
+            prefix = self.get_changelist_formset(request).get_default_prefix()
+            submitted_ids = set(self._get_edited_object_pks(request, prefix))
+            if submitted_ids:
+                # 與 API 批次排序採相同鎖定順序，避免交叉鎖定。
+                queryset = self._get_list_editable_queryset(request, prefix).select_for_update().order_by('pk')
+                locked_ids = {str(pk) for pk in queryset.values_list('pk', flat=True)}
+                if not submitted_ids.issubset(locked_ids):
+                    raise PermissionDenied
+        return super().changelist_view(request, extra_context)
+
+    @transaction.atomic
+    def save_model(self, request, obj, form, change):
+        if not change:
+            if not self.has_add_permission(request) or not self._has_shop_access(request, obj):
+                raise PermissionDenied
+            super().save_model(request, obj, form, change)
+            return
+
+        if not self.has_change_permission(request, obj):
+            raise PermissionDenied
+        get_object_or_404(self.get_queryset(request).select_for_update(), pk=obj.pk)
+        fields = [field.name for field in self.model._meta.concrete_fields if field.name in form.changed_data]
+        if fields:
+            obj.save(update_fields=fields)
 
 
 class AppointmentAdminForm(forms.ModelForm):

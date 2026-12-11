@@ -20,6 +20,17 @@ from .models import Appointment, Customer, Provider, ProviderShift, ServiceItem,
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
 
 
+@transaction.atomic
+def reorder_service_items(orders: dict[int, int], *, shop_id: int) -> list[ServiceItem]:
+    items = list(ServiceItem.objects.select_for_update().filter(shop_id=shop_id, pk__in=orders).order_by('pk'))
+    if len(items) != len(orders):
+        raise Http404
+    for item in items:
+        item.sort_order = orders[item.pk]
+    ServiceItem.objects.bulk_update(items, ['sort_order'])
+    return sorted(items, key=lambda item: (item.sort_order, item.pk))
+
+
 def _ear_revenue(appointment: Appointment, amount: int) -> int:
     ear_prices = []
     nail_prices = []
