@@ -1,10 +1,11 @@
 from datetime import date, time
 
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from booking.models import Appointment, Customer, ProviderShift, ServiceItem, Shop
+from booking.models import Appointment, Customer, Provider, ProviderShift, ServiceItem, Shop
 from booking.test_contracts import BookingFixtures
 
 
@@ -202,3 +203,109 @@ class ProviderShiftValidationTests(BookingFixtures, APITestCase):
         self.assertTrue(off.is_off)
         self.assertIsNone(off.start_time)
         self.assertEqual(off.break_times, [])
+
+    def test_changes_cannot_remove_coverage_for_active_bookings(self):
+        appointment = self.make_appointment()
+        self.authenticate()
+        shift = self.provider.shifts.get()
+        path = f'/api/admin/shifts/{shift.pk}/'
+        for state in ('PENDING', 'CONFIRMED'):
+            Appointment.objects.filter(pk=appointment.pk).update(status=state)
+            for method, changes in (
+                ('delete', {}),
+                ('patch', {'is_off': True}),
+                ('patch', {'end_time': '12:45'}),
+                ('patch', {'start_time': '11:45', 'break_times': []}),
+                ('patch', {'break_times': [{'start': '12:00', 'end': '12:15'}]}),
+            ):
+                with self.subTest(state=state, method=method, changes=changes):
+                    response = getattr(self.client, method)(path, changes, format='json')
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                    self.assertIn('2030-02-15', response.json()['error'])
+        shift.refresh_from_db()
+        self.assertFalse(shift.is_off)
+        self.assertEqual(shift.end_time, time(13))
+        self.assertEqual(shift.break_times, [{'start': '11:00', 'end': '11:30'}])
+
+        boundaries = self.client.patch(path, {
+            'start_time': '10:30', 'end_time': '13:30',
+            'break_times': [{'start': '11:00', 'end': '11:30'}, {'start': '13:00', 'end': '13:30'}],
+        }, format='json')
+        self.assertEqual(boundaries.status_code, status.HTTP_200_OK, boundaries.data)
+        exact_shift = self.client.patch(path, {'start_time': '11:30', 'end_time': '13:00', 'break_times': []}, format='json')
+        self.assertEqual(exact_shift.status_code, status.HTTP_200_OK, exact_shift.data)
+
+    def test_cross_midnight_booking_protects_both_taipei_days_until_it_ends(self):
+        appointment = self.make_appointment()
+        appointment.start_time = parse_datetime('2030-02-14T15:45:00Z')
+        appointment.end_time = parse_datetime('2030-02-14T16:15:00Z')
+        appointment.save(update_fields=['start_time', 'end_time'])
+        previous = ProviderShift.objects.create(
+            provider=self.provider, date=date(2030, 2, 14), start_time=time(20), end_time=time(23, 59),
+        )
+        shift = self.provider.shifts.get(date=date(2030, 2, 15))
+        self.authenticate()
+        self.availability_clock.return_value = parse_datetime('2030-02-14T16:05:00Z')
+        with timezone.override('America/Los_Angeles'):
+            for item in (previous, shift):
+                path = f'/api/admin/shifts/{item.pk}/'
+                response = self.client.delete(path)
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn(item.date.isoformat(), response.json()['error'])
+            updated = self.client.patch(f'/api/admin/shifts/{shift.pk}/', {'start_time': '00:00'}, format='json')
+            self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+
+    def test_ended_cancelled_and_completed_bookings_do_not_block_shift_removal(self):
+        appointment = self.make_appointment()
+        interval = {'start_time': appointment.start_time, 'end_time': appointment.end_time}
+        for state in ('CANCELLED', 'COMPLETED'):
+            Appointment.objects.create(
+                shop=self.shop, provider=self.provider, customer=appointment.customer, status=state, **interval,
+            )
+        appointment.start_time = parse_datetime('2030-02-15T10:00:00+08:00')
+        appointment.end_time = parse_datetime('2030-02-15T11:00:00+08:00')
+        appointment.save(update_fields=['start_time', 'end_time'])
+        self.availability_clock.return_value = appointment.end_time
+        self.authenticate()
+        shift = self.provider.shifts.get()
+        self.assertEqual(self.client.delete(f'/api/admin/shifts/{shift.pk}/').status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(Appointment.objects.count(), 3)
+
+    def test_batch_conflict_leaves_every_existing_shift_and_new_date_unchanged(self):
+        self.make_appointment()
+        self.authenticate()
+        later = ProviderShift.objects.create(
+            provider=self.provider, date=date(2030, 2, 16), start_time=time(10), end_time=time(13),
+        )
+        response = self.client.post('/api/admin/shifts/batch/', {
+            'provider_id': self.provider.pk,
+            'shifts': [{'date': '2030-02-16', 'end_time': '15:00'},
+                       {'date': '2030-02-17', 'is_off': True}, {'date': '2030-02-15', 'is_off': True}],
+        }, format='json')
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('2030-02-15', response.json()['error'])
+        later.refresh_from_db()
+        self.assertEqual(later.end_time, time(13))
+        self.assertFalse(self.provider.shifts.filter(date=date(2030, 2, 17)).exists())
+        self.assertFalse(self.provider.shifts.get(date=date(2030, 2, 15)).is_off)
+
+    def test_manager_transfer_validates_source_then_target(self):
+        appointment = self.make_appointment()
+        other = Provider.objects.create(shop=self.shop, name='Coworker')
+        shift = self.provider.shifts.get()
+        self.authenticate()
+        path = f'/api/admin/shifts/{shift.pk}/'
+        request = {'provider': other.pk, 'end_time': '12:45'}
+        blocked_source = self.client.patch(path, request, format='json')
+        self.assertEqual(blocked_source.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('2030-02-15', blocked_source.json()['error'])
+        appointment.provider = other
+        appointment.save(update_fields=['provider'])
+        blocked_target = self.client.patch(path, request, format='json')
+        self.assertEqual(blocked_target.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('2030-02-15', blocked_target.json()['error'])
+        shift.refresh_from_db()
+        self.assertEqual(shift.provider, self.provider)
+        moved = self.client.patch(path, {'provider': other.pk}, format='json')
+        self.assertEqual(moved.status_code, status.HTTP_200_OK, moved.data)
+        self.assertEqual(moved.json()['provider'], other.pk)

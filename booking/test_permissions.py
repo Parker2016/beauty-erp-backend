@@ -137,9 +137,6 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
             ('patch', f'/api/providers/{self.provider.pk}/'),
             ('delete', f'/api/appointments/{self.own_appointment.pk}/'),
             ('patch', f'/api/appointments/{self.own_appointment.pk}/'),
-            ('post', '/api/admin/shifts/'),
-            ('patch', f'/api/admin/shifts/{self.own_shift.pk}/'),
-            ('post', '/api/admin/shifts/batch/'),
             ('get', '/api/admin/services/'),
             ('get', '/api/admin/services/provider_options/'),
             ('post', '/api/admin/appointments-records/'),
@@ -160,6 +157,88 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
                 self.authenticate_staff()
                 response = self.client.get('/api/admin/appointments-records/')
                 self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_staff_shift_crud_and_batch_bind_the_authenticated_provider(self):
+        self.authenticate_staff()
+        path = '/api/admin/shifts/'
+        created = self.client.post(path, {'date': '2030-02-20', 'is_off': True}, format='json')
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED, created.data)
+        self.assertEqual(created.json()['provider'], self.provider.pk)
+        detail = f"{path}{created.json()['id']}/"
+        self.assertEqual(self.client.get(detail).status_code, status.HTTP_200_OK)
+
+        updated = self.client.put(detail, {
+            'date': '2030-02-20', 'start_time': '10:00', 'end_time': '18:00', 'is_off': False,
+        }, format='json')
+        self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
+        self.assertEqual(updated.json()['provider'], self.provider.pk)
+        patched = self.client.patch(detail, {'provider': self.provider.pk, 'end_time': '19:00'}, format='json')
+        self.assertEqual(patched.status_code, status.HTTP_200_OK, patched.data)
+        self.assertEqual(patched.json()['end_time'], '19:00:00')
+
+        saved = self.client.post(f'{path}batch/', {'shifts': [
+            {'date': '2030-02-20', 'is_off': True}, {'date': '2030-02-21', 'is_off': True},
+        ]}, format='json')
+        self.assertEqual(saved.status_code, status.HTTP_200_OK, saved.data)
+        self.assertEqual(saved.json(), {'message': '排班資料批次儲存成功'})
+        self.assertEqual(list(self.provider.shifts.filter(date__day__in=[20, 21]).values_list('is_off', flat=True)),
+                         [True, True])
+        self.assertEqual(self.client.delete(detail).status_code, status.HTTP_204_NO_CONTENT)
+        self.assertEqual(self.client.get(detail).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_staff_cannot_target_other_shifts_or_supply_foreign_ownership(self):
+        self.authenticate_staff()
+        path = '/api/admin/shifts/'
+        own = f'{path}{self.own_shift.pk}/'
+        for provider in (self.coworker, self.other_provider):
+            self.assertEqual(self.client.get(path, {'provider_id': provider.pk}).status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get(path, {'provider_id': 'all'}).status_code, status.HTTP_403_FORBIDDEN)
+        for shift in (self.coworker_shift, self.other_shift):
+            for method in ('get', 'put', 'patch', 'delete'):
+                with self.subTest(shift=shift.pk, method=method):
+                    response = getattr(self.client, method)(f'{path}{shift.pk}/')
+                    self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        shift_data = {'date': '2030-02-20', 'is_off': True}
+        for key, value in (('provider', self.coworker.pk), ('provider_id', self.other_provider.pk),
+                           ('shop_id', self.shop.pk)):
+            with self.subTest(key=key):
+                for method, url, data in (
+                    ('post', path, {**shift_data, key: value}),
+                    ('patch', own, {'is_off': True, key: value}),
+                    ('post', f'{path}batch/', {'shifts': [shift_data], key: value}),
+                    ('post', f'{path}batch/', {'shifts': [shift_data, {**shift_data, key: value}]}),
+                ):
+                    response = getattr(self.client, method)(url, data, format='json')
+                    self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.data)
+        self.own_shift.refresh_from_db()
+        self.assertFalse(self.own_shift.is_off)
+        self.assertEqual(self.provider.shifts.count(), 1)
+
+    def test_invalid_staff_provider_binding_denies_all_shift_actions(self):
+        path = '/api/admin/shifts/'
+        detail = f'{path}{self.own_shift.pk}/'
+        for provider_id in (None, self.other_provider.pk):
+            UserProfile.objects.filter(user=self.staff).update(provider_id=provider_id)
+            self.authenticate_staff()
+            for method, url in (('get', path), ('get', detail), ('post', path), ('put', detail),
+                                ('patch', detail), ('delete', detail), ('post', f'{path}batch/')):
+                with self.subTest(provider=provider_id, method=method, url=url):
+                    self.assertEqual(getattr(self.client, method)(url).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_manager_can_manage_and_transfer_a_coworker_shift(self):
+        self.authenticate()
+        path = '/api/admin/shifts/'
+        response = self.client.post(path, {
+            'provider': self.coworker.pk, 'date': '2030-02-20', 'is_off': True,
+        }, format='json')
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        detail = f"{path}{response.json()['id']}/"
+        self.assertEqual(self.client.get(detail).status_code, status.HTTP_200_OK)
+        moved = self.client.patch(detail, {'provider': self.provider.pk}, format='json')
+        self.assertEqual(moved.status_code, status.HTTP_200_OK, moved.data)
+        self.assertEqual(moved.json()['provider'], self.provider.pk)
+        self.assertEqual(self.client.delete(detail).status_code, status.HTTP_204_NO_CONTENT)
 
     def test_manager_lists_and_stats_use_profile_shop(self):
         self.authenticate()

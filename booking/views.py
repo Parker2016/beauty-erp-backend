@@ -1,18 +1,25 @@
 # booking/views.py
 import datetime
 import logging
+from collections.abc import Mapping
+from typing import Optional
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.serializers import IntegerField
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from accounts.models import UserRole
-from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin
+from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin, check_shift_owner_fields
 from .availability import services_in_shop
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
-from .services import build_dashboard_period, delete_appointment
+from .services import (
+    ShiftWriteError, build_dashboard_period, delete_appointment, delete_provider_shift,
+    save_provider_shift, save_provider_shift_batch,
+)
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
     AppointmentCreateSerializer, AppointmentDetailSerializer,
@@ -130,18 +137,29 @@ class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 class ProviderShiftViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     queryset = ProviderShift.objects.all()
     serializer_class = ProviderShiftSerializer
-    staff_actions = {'list', 'retrieve'}
+    staff_actions = {'list', 'retrieve', 'create', 'update', 'partial_update', 'destroy', 'batch_save'}
+
+    def handle_exception(self, exc):
+        if isinstance(exc, ShiftWriteError):
+            exc = ValidationError({'error': str(exc)})
+        return super().handle_exception(exc)
 
     def get_queryset(self):
         queryset = self.for_current_shop(
             self.queryset, shop_field='provider__shop_id', provider_field='provider_id'
         )
+        profile = self.request.user.profile
         provider_id = self.request.query_params.get('provider_id')
         start_date = self.request.query_params.get('start_date')
         end_date = self.request.query_params.get('end_date')
 
-        if provider_id and provider_id != 'all':
-            queryset = queryset.filter(provider_id=provider_id)
+        if profile.role == UserRole.STAFF:
+            if provider_id == 'all':
+                raise PermissionDenied('只能查詢本人名下的排班。')
+            if provider_id is not None and provider_id != str(profile.provider_id):
+                raise NotFound()
+        elif provider_id and provider_id != 'all':
+            queryset = queryset.filter(provider_id=IntegerField(min_value=1).run_validation(provider_id))
         
         if start_date:
             queryset = queryset.filter(date__gte=start_date)
@@ -151,47 +169,88 @@ class ProviderShiftViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
         return queryset.order_by('date', 'provider_id')
 
+    def _shift_reference(self, pk: str) -> tuple[int, int]:
+        try:
+            shift_id = int(pk)
+        except (TypeError, ValueError) as error:
+            raise NotFound() from error
+        return get_object_or_404(self.get_queryset().values_list('pk', 'provider_id'), pk=shift_id)
+
+    def _save_single(
+        self, request: Request, *, source: Optional[tuple[int, int]] = None, partial: bool = False,
+    ) -> ProviderShift:
+        profile = request.user.profile
+        if not isinstance(request.data, Mapping):
+            raise ValidationError({'error': '排班資料必須為物件。'})
+        data = request.data.copy()
+        check_shift_owner_fields(profile, data)
+        if profile.role == UserRole.STAFF:
+            provider_id = profile.provider_id
+            data['provider'] = provider_id
+        elif source is not None and partial and 'provider' not in data:
+            provider_id = source[1]
+        else:
+            field = self.get_serializer().fields['provider']
+            try:
+                provider_id = field.run_validation(field.get_value(data)).pk
+            except ValidationError as error:
+                raise ValidationError({'provider': error.detail}) from error
+
+        def validate(instance: Optional[ProviderShift]) -> dict:
+            serializer = self.get_serializer(instance, data=data, partial=partial)
+            serializer.is_valid(raise_exception=True)
+            return serializer.validated_data
+
+        return save_provider_shift(profile=profile, provider_id=provider_id, source=source, validate=validate)
+
+    def create(self, request, *args, **kwargs):
+        shift = self._save_single(request)
+        return Response(self.get_serializer(shift).data, status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        source = self._shift_reference(kwargs['pk'])
+        shift = self._save_single(request, source=source, partial=kwargs.get('partial', False))
+        return Response(self.get_serializer(shift).data)
+
+    def destroy(self, request, *args, **kwargs):
+        shift_id, provider_id = self._shift_reference(kwargs['pk'])
+        delete_provider_shift(shift_id, provider_id, profile=request.user.profile)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=False, methods=['post'], url_path='batch')
     def batch_save(self, request):
+        if not isinstance(request.data, Mapping):
+            return Response({'error': '排班資料必須為物件。'}, status=400)
+        profile = request.user.profile
+        check_shift_owner_fields(profile, request.data)
         provider_id = request.data.get('provider_id')
         shifts_data = request.data.get('shifts')
+        if profile.role == UserRole.STAFF:
+            provider_id = profile.provider_id
         if not provider_id or not shifts_data:
             return Response({'error': '請提供 provider_id 與 shifts 資料陣列'}, status=400)
         if not isinstance(shifts_data, list):
             return Response({'error': 'shifts 必須為資料陣列。'}, status=400)
 
-        provider = get_object_or_404(self.for_current_shop(Provider.objects.all()), id=provider_id)
         date_field = self.get_serializer().fields['date']
         incoming = {}
         try:
+            provider_id = IntegerField(min_value=1).run_validation(provider_id)
             for shift in shifts_data:
                 if not isinstance(shift, dict):
                     raise ValidationError('每筆排班必須為物件。')
+                check_shift_owner_fields(profile, shift, batch_item=True)
                 shift_date = date_field.run_validation(shift.get('date'))
                 if shift_date in incoming:
                     raise ValidationError(f'排班日期重複：{shift_date}')
                 incoming[shift_date] = shift
 
-            with transaction.atomic():
-                existing = {
-                    shift.date: shift for shift in ProviderShift.objects.filter(provider=provider, date__in=incoming)
-                }
-                to_create, to_update = [], []
-                for shift_date, shift_data in incoming.items():
-                    instance = existing.get(shift_date)
-                    serializer = BatchProviderShiftSerializer(
-                        instance, data=shift_data, partial=instance is not None,
-                    )
-                    serializer.is_valid(raise_exception=True)
-                    if instance is None:
-                        to_create.append(ProviderShift(provider=provider, **serializer.validated_data))
-                    else:
-                        for field, value in serializer.validated_data.items():
-                            setattr(instance, field, value)
-                        to_update.append(instance)
+            def validate(instance: Optional[ProviderShift], data: dict) -> dict:
+                serializer = BatchProviderShiftSerializer(instance, data=data, partial=instance is not None)
+                serializer.is_valid(raise_exception=True)
+                return serializer.validated_data
 
-                ProviderShift.objects.bulk_update(to_update, ['start_time', 'end_time', 'is_off', 'break_times'])
-                ProviderShift.objects.bulk_create(to_create)
+            save_provider_shift_batch(provider_id, incoming, profile=profile, validate=validate)
         except ValidationError as error:
             return Response({'error': f'排班資料格式錯誤：{error.detail}'}, status=400)
 

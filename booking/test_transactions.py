@@ -27,6 +27,30 @@ class BookingTransactionTests(BookingFixtures, APITestCase):
         staff = User.objects.get(pk=self.user.pk)
         self.client.force_authenticate(user=staff)
 
+    def test_staff_shift_edit_takes_provider_lock_and_cannot_close_an_occupied_day(self):
+        self.make_appointment()
+        self.authenticate_staff()
+        shift = self.provider.shifts.get()
+        with patch.object(Provider.objects, 'select_for_update', wraps=Provider.objects.select_for_update) as lock:
+            result = self.client.patch(f'/api/admin/shifts/{shift.pk}/', {'is_off': True}, format='json')
+        lock.assert_called_once_with()
+        self.assertEqual(result.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn(shift.date.isoformat(), result.json()['error'])
+        shift.refresh_from_db()
+        self.assertFalse(shift.is_off)
+
+    def test_staff_shift_batch_rolls_back_updates_if_creating_new_rows_fails(self):
+        self.authenticate_staff()
+        shift = self.provider.shifts.get()
+        with patch.object(ProviderShift.objects, 'bulk_create', side_effect=RuntimeError('Shift insert failed')):
+            with self.assertRaisesMessage(RuntimeError, 'Shift insert failed'):
+                self.client.post('/api/admin/shifts/batch/', {'shifts': [
+                    {'date': '2030-02-15', 'end_time': '15:00'}, {'date': '2030-02-16', 'is_off': True},
+                ]}, format='json')
+        shift.refresh_from_db()
+        self.assertEqual(shift.end_time, time(13))
+        self.assertEqual(self.provider.shifts.count(), 1)
+
     def make_blocking_appointment(self, start: str, end: str, *, provider=None) -> Appointment:
         provider = provider or self.provider
         customer = Customer.objects.create(shop=self.shop, name='Second guest')
@@ -272,6 +296,9 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
         self.addCleanup(clock.stop)
         self.shop = Shop.objects.create(name='PostgreSQL test shop')
         self.provider = Provider.objects.create(shop=self.shop, name='Stylist')
+        self.staff_profile = UserProfile.objects.create(
+            user=User.objects.create_user('shift-staff'), shop=self.shop, provider=self.provider, role=UserRole.STAFF,
+        )
         self.service = ServiceItem.objects.create(shop=self.shop, name='Manicure', duration_minutes=60, price=1000)
         ProviderShift.objects.create(
             provider=self.provider, date=date(2030, 2, 15), start_time=time(10), end_time=time(13),
@@ -306,21 +333,49 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
         self.assertEqual(Appointment.objects.filter(provider=self.provider).count(), 1)
 
     def assert_competing_booking_waits_and_rechecks(self, reserve_slot):
+        with self.assertRaises(ValidationError) as error:
+            self.competing_write_after_lock(
+                reserve_slot, lambda: services.create_booking({**self.payload, 'line_uid': 'U-competitor'}),
+            )
+        self.assertIn('start_time', error.exception.message_dict)
+
+    def close_shift(self):
+        services.save_provider_shift_batch(
+            self.provider.pk, {date(2030, 2, 15): {
+                'is_off': True, 'start_time': None, 'end_time': None, 'break_times': [],
+            }}, profile=self.staff_profile, validate=lambda instance, data: data,
+        )
+
+    def test_booking_waits_for_shift_removal_from_availability(self):
+        self.assert_competing_booking_waits_and_rechecks(self.close_shift)
+        self.assertTrue(self.provider.shifts.get().is_off)
+        self.assertFalse(Appointment.objects.exists())
+
+    def test_shift_write_waits_for_booking_and_rechecks_conflicts(self):
+        def reserve_slot():
+            services.create_booking({**self.payload, 'line_uid': 'U-winner'})
+
+        with self.assertRaisesMessage(services.ShiftWriteError, '2030-02-15'):
+            self.competing_write_after_lock(reserve_slot, self.close_shift)
+        self.assertFalse(self.provider.shifts.get().is_off)
+        self.assertEqual(Appointment.objects.count(), 1)
+
+    def competing_write_after_lock(self, reserve_slot, write):
         competitor_pid = Queue()
 
-        def book_on_separate_connection():
+        def write_on_separate_connection():
             try:
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT pg_backend_pid()')
                     competitor_pid.put(cursor.fetchone()[0])
-                return services.create_booking({**self.payload, 'line_uid': 'U-competitor'})
+                return write()
             finally:
                 connection.close()
 
         with ThreadPoolExecutor(max_workers=1) as worker:
             with transaction.atomic():
                 reserve_slot()
-                competitor = worker.submit(book_on_separate_connection)
+                competitor = worker.submit(write_on_separate_connection)
                 pid = competitor_pid.get(timeout=5)
                 with connection.cursor() as cursor:
                     cursor.execute('SELECT pg_backend_pid()')
@@ -334,6 +389,4 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
                             sleep(0.01)
                     self.assertIn(winner_pid, blockers)
 
-            with self.assertRaises(ValidationError) as error:
-                competitor.result(timeout=5)
-            self.assertIn('start_time', error.exception.message_dict)
+            return competitor.result(timeout=5)
