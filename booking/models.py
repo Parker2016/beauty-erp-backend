@@ -87,6 +87,7 @@ class ServiceItem(models.Model):
     providers = models.ManyToManyField(Provider, related_name='provided_services')
 
     is_addon = models.BooleanField(default=False, verbose_name="是否為加購項")
+    sort_order = models.PositiveIntegerField(default=0)
     
     PRICE_TYPE_CHOICES = [
         ('FIXED', '固定定價'),

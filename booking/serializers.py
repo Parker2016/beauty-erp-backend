@@ -1,6 +1,8 @@
 from typing import Callable
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.shortcuts import get_object_or_404
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
@@ -36,6 +38,13 @@ class ServiceItemSerializer(serializers.ModelSerializer):
             'is_addon',
             'category'
         ]
+
+
+class ProviderServiceItemSerializer(ServiceItemSerializer):
+    class Meta(ServiceItemSerializer.Meta):
+        fields = [*ServiceItemSerializer.Meta.fields, 'sort_order']
+        read_only_fields = ['sort_order']
+
 
 class ProviderSerializer(serializers.ModelSerializer):
     """人員序列化器 (支援 CRUD 完整欄位)"""
@@ -134,12 +143,16 @@ class AdminProviderOptionSerializer(serializers.ModelSerializer):
         model = Provider
         fields = ['id', 'name']
 
+MAX_SERVICE_SORT_ORDER = 2147483647
+
+
 class AdminServiceItemSerializer(serializers.ModelSerializer):
     """
     管理後台服務品項 CRUD 專用 Serializer (完全體：支援彈性計價與加購分類)
     """
     # 讀取時：嵌套美甲師基本物件列表
     providers = AdminProviderOptionSerializer(many=True, read_only=True)
+    sort_order = serializers.IntegerField(min_value=0, max_value=MAX_SERVICE_SORT_ORDER, required=False)
     
     # 寫入時：接收純數字陣列 (例如 [1, 2])，不與 Model 欄位直接衝突
     provider_ids = serializers.ListField(
@@ -153,7 +166,7 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
         model = ServiceItem
         fields = [
             'id', 'name', 'duration_minutes', 'price', 
-            'description', 'providers', 'provider_ids',
+            'description', 'providers', 'provider_ids', 'sort_order',
             # 💡 核心補強：釋放新欄位給後台管理介面進行寫入與修改
             'price_type',  # 💸 FIXED (固定) / STARTING (起價) / QUOTE (現場報價)
             'is_addon',    # ➕ True (加購項目) / False (主服務)
@@ -168,6 +181,7 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
             raise NotFound()
         return provider_ids
 
+    @transaction.atomic
     def create(self, validated_data):
         # 1. 剝離出多對多的美甲師 ID 陣列
         provider_ids = validated_data.pop('provider_ids', [])
@@ -182,7 +196,12 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
             
         return service_item
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        instance = get_object_or_404(
+            ServiceItem.objects.select_for_update(), pk=instance.pk,
+            shop_id=self.context['request'].user.profile.shop_id,
+        )
         # 1. 剝離出多對多的美甲師 ID 陣列
         provider_ids = validated_data.pop('provider_ids', None)
         
@@ -195,6 +214,28 @@ class AdminServiceItemSerializer(serializers.ModelSerializer):
             instance.providers.set(providers)
             
         return instance
+
+
+class ReorderIntegerField(serializers.IntegerField):
+    def to_internal_value(self, data) -> int:
+        if type(data) is not int:
+            self.fail('invalid')
+        return super().to_internal_value(data)
+
+
+class ServiceReorderItemSerializer(serializers.Serializer):
+    id = ReorderIntegerField(min_value=1, max_value=2**63 - 1)
+    sort_order = ReorderIntegerField(min_value=0, max_value=MAX_SERVICE_SORT_ORDER)
+
+
+class ServiceReorderSerializer(serializers.Serializer):
+    items = ServiceReorderItemSerializer(many=True, allow_empty=False)
+
+    def validate_items(self, items: list[dict]) -> list[dict]:
+        if len({item['id'] for item in items}) != len(items):
+            raise serializers.ValidationError('服務項目 ID 不可重複。')
+        return items
+
 
 class AdminServiceRecordSerializer(serializers.ModelSerializer):
     """施作紀錄的扁平轉譯器"""
