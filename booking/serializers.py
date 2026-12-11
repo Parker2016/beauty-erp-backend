@@ -356,6 +356,11 @@ class ProviderShiftSerializer(serializers.ModelSerializer):
             raise NotFound()
         return provider
 
+    def validate_date(self, value):
+        if value == value.max:
+            raise serializers.ValidationError('排班日期超出可用範圍。')
+        return value
+
     def validate(self, data):
         is_off = data.get('is_off', getattr(self.instance, 'is_off', False))
         if is_off:

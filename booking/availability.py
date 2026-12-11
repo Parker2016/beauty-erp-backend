@@ -79,7 +79,7 @@ class WorkWindow(NamedTuple):
         )
 
 
-def _work_window(shift: Optional[ProviderShift]) -> Optional[WorkWindow]:
+def work_window_for_shift(shift: Optional[ProviderShift]) -> Optional[WorkWindow]:
     if shift is None or shift.is_off or not shift.start_time or not shift.end_time:
         return None
     if shift.start_time >= shift.end_time:
@@ -100,7 +100,7 @@ def _work_window(shift: Optional[ProviderShift]) -> Optional[WorkWindow]:
 def validate_bookable_window(provider: Provider, start: datetime, end: datetime) -> None:
     now = current_time()
     shift_date = timezone.localtime(start, TAIPEI).date()
-    window = _work_window(provider.shifts.filter(date=shift_date).first())
+    window = work_window_for_shift(provider.shifts.filter(date=shift_date).first())
     if start < now:
         raise ValidationError({'start_time': '不能預約已經過去的時段。'})
     if window is None or not window.permits(start, end, now):
@@ -133,7 +133,7 @@ def available_slots(
     now = current_time()
     if target_date < timezone.localtime(now, TAIPEI).date():
         return []
-    window = _work_window(provider.shifts.filter(date=target_date).first())
+    window = work_window_for_shift(provider.shifts.filter(date=target_date).first())
     duration = _selection_duration(provider, service_items, addon_items)
     if window is None or duration <= timedelta():
         return []
@@ -162,7 +162,7 @@ def month_availability(
         return {'month_status': status, 'first_available_date': None}
 
     shifts = provider.shifts.filter(date__range=(max(first_day, today), last_day)).order_by('date')
-    working = [window for shift in shifts if (window := _work_window(shift)) is not None]
+    working = [window for shift in shifts if (window := work_window_for_shift(shift)) is not None]
     if not working:
         return {'month_status': status, 'first_available_date': None}
     # The first opening and last closing bound the bulk query, including cross-midnight appointments.

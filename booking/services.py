@@ -1,18 +1,20 @@
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from itertools import chain
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
+from accounts.models import UserProfile, UserRole
+from . import availability
 from .availability import (
     OCCUPIED_STATUSES, occupied_appointments, service_duration, services_in_shop,
     validate_bookable_window,
 )
 from .managers import AppointmentQuerySet, REVENUE_STATUSES
-from .models import Appointment, Customer, Provider, ServiceItem, ServiceRecord
+from .models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
@@ -80,6 +82,121 @@ def _lock_providers(*provider_ids: int, shop_id: Optional[int] = None) -> dict[i
         providers = providers.filter(shop_id=shop_id)
     providers = providers.order_by('pk')
     return {provider.pk: provider for provider in providers}
+
+
+class ShiftWriteError(Exception):
+    pass
+
+
+def _lock_shift_providers(profile: UserProfile, *provider_ids: int) -> dict[int, Provider]:
+    if profile.role == UserRole.STAFF and not UserProfile.objects.select_for_update().filter(
+        pk=profile.pk, role=UserRole.STAFF, shop_id=profile.shop_id, provider_id=profile.provider_id,
+    ).first():
+        raise PermissionDenied('排班權限已變更，請重新登入。')
+    if profile.role == UserRole.STAFF and set(provider_ids) != {profile.provider_id}:
+        raise PermissionDenied('只能管理本人名下的排班。')
+    providers = _lock_providers(*provider_ids, shop_id=profile.shop_id)
+    if len(providers) != len(set(provider_ids)):
+        if profile.role == UserRole.STAFF:
+            raise PermissionDenied('只能管理本人名下的排班。')
+        raise Http404
+    return providers
+
+
+def _validate_shift_changes(
+    changes: dict[tuple[int, date], Optional[ProviderShift]], *, shop_id: int,
+) -> None:
+    now = availability.current_time()
+    conflicts = set()
+    for provider_id in {provider_id for provider_id, _ in changes}:
+        by_date = {day: shift for (owner, day), shift in changes.items() if owner == provider_id}
+        start = datetime.combine(min(by_date), time.min, availability.TAIPEI)
+        end = datetime.combine(max(by_date) + timedelta(days=1), time.min, availability.TAIPEI)
+        appointments = list(occupied_appointments(provider_id, start, end).filter(
+            shop_id=shop_id, end_time__gt=now,
+        ).values_list('start_time', 'end_time'))
+        for day, shift in by_date.items():
+            day_start = datetime.combine(day, time.min, availability.TAIPEI)
+            day_end = day_start + timedelta(days=1)
+            window = availability.work_window_for_shift(shift)
+            for start_time, end_time in appointments:
+                segment_start, segment_end = max(day_start, start_time), min(day_end, end_time)
+                if segment_start < segment_end and (
+                    window is None or not window.permits(segment_start, segment_end, segment_start)
+                ):
+                    conflicts.add(day)
+                    break
+    if conflicts:
+        dates = '、'.join(day.isoformat() for day in sorted(conflicts))
+        raise ShiftWriteError(f'排班異動與既有預約衝突：{dates}。請先調整預約。')
+
+
+@transaction.atomic
+def save_provider_shift(
+    *, profile: UserProfile, provider_id: int, validate: Callable[[Optional[ProviderShift]], dict],
+    source: Optional[tuple[int, int]] = None,
+) -> ProviderShift:
+    old_key = None
+    if source is None:
+        provider = _lock_shift_providers(profile, provider_id)[provider_id]
+        shift = ProviderShift()
+    else:
+        shift_id, source_id = source
+        provider = _lock_shift_providers(profile, provider_id, source_id)[provider_id]
+        shift = get_object_or_404(ProviderShift.objects.select_for_update(), pk=shift_id, provider_id=source_id)
+        old_key = (source_id, shift.date)
+
+    data = validate(shift if source is not None else None)
+    data.pop('provider', None)
+    shift.provider = provider
+    for field, value in data.items():
+        setattr(shift, field, value)
+
+    if ProviderShift.objects.filter(provider=provider, date=shift.date).exclude(pk=shift.pk).exists():
+        raise ShiftWriteError(f'{shift.date.isoformat()} 已有排班。')
+    changes = {old_key: None} if old_key is not None else {}
+    changes[(provider_id, shift.date)] = shift
+    _validate_shift_changes(changes, shop_id=profile.shop_id)
+    shift.save()
+    return shift
+
+
+@transaction.atomic
+def delete_provider_shift(shift_id: int, provider_id: int, *, profile: UserProfile) -> None:
+    _lock_shift_providers(profile, provider_id)
+    shift = get_object_or_404(ProviderShift.objects.select_for_update(), pk=shift_id, provider_id=provider_id)
+    _validate_shift_changes({(provider_id, shift.date): None}, shop_id=profile.shop_id)
+    shift.delete()
+
+
+@transaction.atomic
+def save_provider_shift_batch(
+    provider_id: int, incoming: dict[date, dict], *, profile: UserProfile,
+    validate: Callable[[Optional[ProviderShift], dict], dict],
+) -> None:
+    provider = _lock_shift_providers(profile, provider_id)[provider_id]
+    existing = {
+        shift.date: shift for shift in ProviderShift.objects.select_for_update().filter(
+            provider=provider, date__in=incoming,
+        )
+    }
+    changes = {}
+    to_create, to_update = [], []
+    for day, data in incoming.items():
+        shift = existing.get(day)
+        values = validate(shift, data)
+        if shift is None:
+            shift = ProviderShift(provider=provider, **values)
+            to_create.append(shift)
+        else:
+            for field, value in values.items():
+                setattr(shift, field, value)
+            to_update.append(shift)
+        changes[(provider_id, day)] = shift
+
+    _validate_shift_changes(changes, shop_id=profile.shop_id)
+    ProviderShift.objects.bulk_update(to_update, ['start_time', 'end_time', 'is_off', 'break_times'])
+    ProviderShift.objects.bulk_create(to_create)
 
 
 def _get_appointment_for_update(

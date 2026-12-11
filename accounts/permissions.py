@@ -2,10 +2,11 @@ from collections.abc import Mapping
 from typing import Optional
 
 from django.db.models import QuerySet
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.permissions import AllowAny, BasePermission
 from rest_framework.request import Request
 
-from .models import UserRole
+from .models import UserProfile, UserRole
 
 
 class PublicAccess(AllowAny):
@@ -51,6 +52,16 @@ class CanEditAppointmentWithRecord(IsShopStaff):
             and isinstance(request.data, Mapping)
             and self.staff_fields.issuperset(request.data)
         )
+
+
+def check_shift_owner_fields(profile: UserProfile, data: Mapping, *, batch_item: bool = False) -> None:
+    if profile.role != UserRole.STAFF:
+        return
+    if {'shop', 'shop_id'}.intersection(data) or any(
+        key in data and (batch_item or str(data[key]) != str(profile.provider_id))
+        for key in ('provider', 'provider_id')
+    ):
+        raise PermissionDenied('只能管理本人名下的排班。')
 
 
 class ShopAccessMixin:
