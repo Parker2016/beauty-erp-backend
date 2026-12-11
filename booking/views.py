@@ -10,10 +10,13 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import IntegerField
 from django.db import transaction
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils.http import content_disposition_header
 from accounts.models import UserRole
 from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin, check_shift_owner_fields
 from .availability import services_in_shop
+from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appointments
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import (
@@ -303,7 +306,7 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     業主管理後台核心 API
     """
-    staff_actions = {'calendar_appointments', 'dashboard_stats'}
+    staff_actions = {'calendar_appointments', 'dashboard_stats', 'appointment_export'}
 
     def _dashboard_appointments(self) -> AppointmentQuerySet:
         appointments = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')
@@ -326,6 +329,27 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
             return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
         serializer = AdminCalendarAppointmentSerializer(queryset, many=True)
         return Response(serializer.data)
+
+    @action(detail=False, methods=['get'], url_path='appointments/export')
+    def appointment_export(self, request: Request) -> HttpResponse:
+        file_format = request.query_params.get('file_format', 'xlsx')
+        try:
+            start, end = parse_dashboard_date_range(
+                request.query_params.get('start_date'), request.query_params.get('end_date'),
+            )
+            appointments = self._dashboard_appointments().for_export(start, end, shop_id=request.user.profile.shop_id)
+        except ValueError as error:
+            return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            content = export_appointments(appointments, file_format)
+        except AppointmentExportError as error:
+            return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+        response = HttpResponse(content, content_type=EXPORT_CONTENT_TYPES[file_format])
+        filename = f'預約總表_{start.isoformat()}_{end.isoformat()}.{file_format}'
+        response['Content-Disposition'] = content_disposition_header(True, filename)
+        response['Cache-Control'] = 'private, no-store'
+        return response
 
     @action(detail=False, methods=['get'], url_path='stats')
     def dashboard_stats(self, request):
