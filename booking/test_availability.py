@@ -67,8 +67,17 @@ class BookingAvailabilityTests(BookingFixtures, APITestCase):
         self.assertEqual(appointment.end_time, parse_datetime('2030-02-15T01:00:00+08:00'))
 
     def test_reads_and_creation_share_occupied_statuses(self):
-        for appointment_status in ('CANCELLED', 'COMPLETED'):
-            self.occupy(self.start, self.end, appointment_status)
+        appointment = self.occupy(self.start, self.end, 'PENDING')
+        for state in ('PENDING', 'CONFIRMED'):
+            with self.subTest(state=state):
+                Appointment.objects.filter(pk=appointment.pk).update(status=state)
+                self.assertEqual(self.daily_slots().json(), [])
+                self.assertEqual(self.month_status()['month_status']['2030-02-15'], 'FULL')
+                response = self.client.post('/api/appointments/', self.booking_payload(), format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('start_time', response.json())
+
+        Appointment.objects.filter(pk=appointment.pk).update(status='CANCELLED')
         self.assertEqual(len(self.daily_slots().json()), 1)
         self.assertEqual(self.month_status()['month_status']['2030-02-15'], 'AVAILABLE')
 
@@ -128,6 +137,7 @@ class BookingAvailabilityTests(BookingFixtures, APITestCase):
 
     def test_manager_can_move_appointment_without_provider_id_outside_shift(self):
         appointment = self.make_appointment()
+        Appointment.objects.filter(pk=appointment.pk).update(status='PENDING')
         self.authenticate()
         new_start = '2030-02-14T09:00:00+08:00'
 
@@ -135,13 +145,13 @@ class BookingAvailabilityTests(BookingFixtures, APITestCase):
             'start_time': new_start,
         }, format='json')
         confirmed = self.client.patch(f'/api/admin/appointments-records/{appointment.pk}/', {
-            'status': 'COMPLETED',
+            'status': 'CONFIRMED',
         }, format='json')
 
         self.assertEqual(moved.status_code, status.HTTP_200_OK)
         self.assertEqual(moved.json()['start_time'], new_start)
         self.assertEqual(confirmed.status_code, status.HTTP_200_OK)
-        self.assertEqual(confirmed.json()['status'], 'COMPLETED')
+        self.assertEqual(confirmed.json()['status'], 'CONFIRMED')
 
 
 class ProviderShiftValidationTests(BookingFixtures, APITestCase):
@@ -255,16 +265,19 @@ class ProviderShiftValidationTests(BookingFixtures, APITestCase):
             updated = self.client.patch(f'/api/admin/shifts/{shift.pk}/', {'start_time': '00:00'}, format='json')
             self.assertEqual(updated.status_code, status.HTTP_200_OK, updated.data)
 
-    def test_ended_cancelled_and_completed_bookings_do_not_block_shift_removal(self):
+    def test_ended_and_cancelled_bookings_do_not_block_shift_removal(self):
         appointment = self.make_appointment()
-        interval = {'start_time': appointment.start_time, 'end_time': appointment.end_time}
-        for state in ('CANCELLED', 'COMPLETED'):
-            Appointment.objects.create(
-                shop=self.shop, provider=self.provider, customer=appointment.customer, status=state, **interval,
-            )
+        Appointment.objects.create(
+            shop=self.shop, provider=self.provider, customer=appointment.customer, status='CANCELLED',
+            start_time=appointment.start_time, end_time=appointment.end_time,
+        )
         appointment.start_time = parse_datetime('2030-02-15T10:00:00+08:00')
         appointment.end_time = parse_datetime('2030-02-15T11:00:00+08:00')
         appointment.save(update_fields=['start_time', 'end_time'])
+        Appointment.objects.create(
+            shop=self.shop, provider=self.provider, customer=appointment.customer, status='PENDING',
+            start_time=appointment.start_time, end_time=appointment.end_time,
+        )
         self.availability_clock.return_value = appointment.end_time
         self.authenticate()
         shift = self.provider.shifts.get()

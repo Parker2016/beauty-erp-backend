@@ -10,7 +10,7 @@ from django.utils import timezone
 
 
 MAX_CALENDAR_DAYS = 90
-REVENUE_STATUSES = ('PENDING', 'CONFIRMED', 'COMPLETED')
+REVENUE_STATUS = 'CONFIRMED'
 TAIPEI = ZoneInfo('Asia/Taipei')
 DATE_FORMAT = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}')
 
@@ -76,7 +76,7 @@ class AppointmentQuerySet(models.QuerySet):
         today_window = _date_window(today, today)
         week_window = _date_window(week_start, week_start + timedelta(days=6))
         month_window = _date_window(*month_dates(today))
-        revenue_filter = Q(status__in=REVENUE_STATUSES)
+        revenue_filter = Q(status=REVENUE_STATUS)
 
         stats = self.aggregate(
             today_revenue=Sum('final_price', filter=today_window & revenue_filter),

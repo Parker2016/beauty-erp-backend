@@ -360,6 +360,24 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
         self.assertEqual(self.own_appointment.final_price, 0)
         self.assertEqual(self.own_appointment.payment_method, 'CASH')
 
+    def test_appointment_updates_reject_retired_status_without_writing(self):
+        appointment = self.own_appointment
+        path = f'/api/admin/appointments-records/{appointment.pk}/'
+        for authenticate in (self.authenticate, self.authenticate_staff):
+            authenticate()
+            for method in ('put', 'patch'):
+                with self.subTest(actor=authenticate.__name__, method=method):
+                    response = getattr(self.client, method)(path, {
+                        'status': 'COMPLETED', 'start_time': self.start, 'final_price': 0,
+                        'record': {'materials_note': 'Reject this change'},
+                    }, format='json')
+                    self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.data)
+                    self.assertIn('status', response.json())
+                    appointment.refresh_from_db()
+                    self.assertEqual(appointment.status, 'CONFIRMED')
+                    self.assertEqual(appointment.final_price, 100)
+                    self.assertFalse(ServiceRecord.objects.filter(appointment=appointment).exists())
+
     def test_staff_write_rejects_mixed_fields_and_appointments_outside_scope(self):
         self.authenticate_staff()
         path = f'/api/admin/appointments-records/{self.own_appointment.pk}/'
