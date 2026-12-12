@@ -87,3 +87,32 @@ class BookingMigrationTests(SimpleTestCase):
             'by_service_category': {'NAIL': 3000, 'EAR': 0},
         })
         self.assertEqual(current.get_dashboard_stats(day)['revenue'], {'today': 3000, 'week': 3000, 'month': 3000})
+
+    def test_0018_adds_an_independent_schedule_block_table_with_constraints_and_indexes(self):
+        apps = self.migrate('0017_restrict_appointment_status')
+        shop = apps.get_model('booking', 'Shop').objects.using(self.db_alias).create(name='Historical shop')
+        provider = apps.get_model('booking', 'Provider').objects.using(self.db_alias).create(shop=shop, name='Stylist')
+        customer = apps.get_model('booking', 'Customer').objects.using(self.db_alias).create(shop=shop, name='Guest')
+        start = parse_datetime('2025-04-15T10:00:00+08:00')
+        end = parse_datetime('2025-04-15T11:00:00+08:00')
+        appointment = apps.get_model('booking', 'Appointment').objects.using(self.db_alias).create(
+            shop=shop, provider=provider, customer=customer, status='CONFIRMED', final_price=1200,
+            start_time=start, end_time=end,
+        )
+
+        apps = self.migrate('0018_schedule_block')
+        model = apps.get_model('booking', 'ScheduleBlock')
+        blocks = model.objects.using(self.db_alias)
+        self.assertFalse(blocks.exists())
+        data = {'shop_id': shop.pk, 'provider_id': provider.pk, 'title': '個人行程', 'start_time': start}
+        with self.assertRaises(IntegrityError), transaction.atomic(using=self.db_alias):
+            blocks.create(**data, end_time=start)
+        self.assertEqual(blocks.create(**data, end_time=end).memo, '')
+        self.assertEqual(list(Appointment.objects.using(self.db_alias).values_list('pk', 'final_price', 'status')),
+                         [(appointment.pk, 1200, 'CONFIRMED')])
+        with self.db.cursor() as cursor:
+            constraints = self.db.introspection.get_constraints(cursor, model._meta.db_table)
+        self.assertTrue(constraints['schedule_block_end_after_start']['check'])
+        indexes = {tuple(index['columns']) for index in constraints.values() if index['index']}
+        self.assertIn(('shop_id', 'provider_id', 'start_time'), indexes)
+        self.assertIn(('shop_id', 'start_time'), indexes)

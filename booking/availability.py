@@ -9,7 +9,7 @@ from django.db.models import QuerySet
 from django.utils import timezone
 from django.utils.timezone import now as current_time
 
-from .models import Appointment, Provider, ProviderShift, ServiceItem
+from .models import Appointment, Provider, ProviderShift, ScheduleBlock, ServiceItem
 
 
 TAIPEI = ZoneInfo('Asia/Taipei')
@@ -33,6 +33,18 @@ def occupied_appointments(provider_id: int, start: datetime, end: datetime) -> Q
     return Appointment.objects.filter(
         provider_id=provider_id, status__in=OCCUPIED_STATUSES, start_time__lt=end, end_time__gt=start,
     )
+
+
+def occupied_schedule_blocks(shop_id: int, provider_id: int, start: datetime, end: datetime) -> QuerySet:
+    return ScheduleBlock.objects.filter(
+        shop_id=shop_id, provider_id=provider_id, start_time__lt=end, end_time__gt=start,
+    )
+
+
+def _occupied_intervals(provider: Provider, start: datetime, end: datetime) -> list[Interval]:
+    appointments = occupied_appointments(provider.pk, start, end).values_list('start_time', 'end_time')
+    blocks = occupied_schedule_blocks(provider.shop_id, provider.pk, start, end).values_list('start_time', 'end_time')
+    return list(appointments.union(blocks, all=True).order_by('start_time'))
 
 
 def parse_break_times(break_times: object) -> list[tuple[time, time]]:
@@ -137,7 +149,7 @@ def available_slots(
     duration = _selection_duration(provider, service_items, addon_items)
     if window is None or duration <= timedelta():
         return []
-    occupied = list(occupied_appointments(provider.pk, window.start, window.end).values_list('start_time', 'end_time'))
+    occupied = _occupied_intervals(provider, window.start, window.end)
     return [
         {'start_time': start.isoformat(), 'end_time': end.isoformat()}
         for start, end in _slots(window, duration, now, occupied)
@@ -166,9 +178,7 @@ def month_availability(
     if not working:
         return {'month_status': status, 'first_available_date': None}
     # The first opening and last closing bound the bulk query, including cross-midnight appointments.
-    occupied = list(occupied_appointments(
-        provider.pk, working[0].start, working[-1].end,
-    ).order_by('start_time').values_list('start_time', 'end_time'))
+    occupied = _occupied_intervals(provider, working[0].start, working[-1].end)
 
     first_available = None
     next_occupied = 0

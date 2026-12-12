@@ -17,7 +17,7 @@ from rest_framework.test import APITestCase
 
 from accounts.models import UserProfile, UserRole
 from booking import services
-from booking.models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord, Shop
+from booking.models import Appointment, Customer, Provider, ProviderShift, ScheduleBlock, ServiceItem, ServiceRecord, Shop
 from booking.test_contracts import BookingFixtures
 
 
@@ -359,6 +359,44 @@ class PostgreSQLBookingLockTests(TransactionTestCase):
             self.competing_write_after_lock(reserve_slot, self.close_shift)
         self.assertFalse(self.provider.shifts.get().is_off)
         self.assertEqual(Appointment.objects.count(), 1)
+
+    def reserve_schedule_block(self):
+        return services.save_schedule_block({
+            'start_time': self.payload['start_time'], 'end_time': parse_datetime('2030-02-15T12:30:00+08:00'),
+            'title': 'Personal event',
+        }, profile=self.staff_profile, user_id=self.staff_profile.user_id)
+
+    def test_booking_waits_for_schedule_block_and_rechecks_after_commit(self):
+        self.assert_competing_booking_waits_and_rechecks(self.reserve_schedule_block)
+        self.assertEqual(ScheduleBlock.objects.count(), 1)
+        self.assertFalse(Appointment.objects.exists())
+        self.assertFalse(Customer.objects.exists())
+
+    def test_schedule_block_waits_for_booking_and_rechecks_after_commit(self):
+        def reserve_slot():
+            services.create_booking({**self.payload, 'line_uid': 'U-winner'})
+
+        with self.assertRaises(services.ScheduleBlockConflict) as error:
+            self.competing_write_after_lock(reserve_slot, self.reserve_schedule_block)
+        self.assertEqual(error.exception.code, 'appointment_conflict')
+        self.assertEqual(Appointment.objects.count(), 1)
+        self.assertFalse(ScheduleBlock.objects.exists())
+
+    def test_competing_schedule_blocks_wait_on_same_provider_with_distinct_profile_locks(self):
+        manager = UserProfile.objects.create(
+            user=User.objects.create_user('block-manager'), shop=self.shop, role=UserRole.MANAGER,
+        )
+
+        def reserve_as_manager():
+            services.save_schedule_block({
+                'provider_id': self.provider.pk, 'start_time': self.payload['start_time'],
+                'end_time': parse_datetime('2030-02-15T12:30:00+08:00'), 'title': 'Manager event',
+            }, profile=manager, user_id=manager.user_id)
+
+        with self.assertRaises(services.ScheduleBlockConflict) as error:
+            self.competing_write_after_lock(self.reserve_schedule_block, reserve_as_manager)
+        self.assertEqual(error.exception.code, 'schedule_block_conflict')
+        self.assertEqual(list(ScheduleBlock.objects.values_list('title', flat=True)), ['Personal event'])
 
     def competing_write_after_lock(self, reserve_slot, write):
         competitor_pid = Queue()

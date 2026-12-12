@@ -2,19 +2,22 @@ from typing import Optional
 
 from django import forms
 from django.contrib import admin
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.db.models import QuerySet
 from django.http import HttpRequest
 from django.shortcuts import get_object_or_404
 from import_export import resources
 from import_export.admin import ImportExportModelAdmin
-from accounts.models import UserRole
+from accounts.models import UserProfile, UserRole
 from .models import (
-    Shop, Customer, Provider, ServiceItem, Appointment, ServiceRecord,
+    Shop, Customer, Provider, ServiceItem, Appointment, ScheduleBlock, ServiceRecord,
     DesignPriceItem, AppointmentDesignQuote, AppointmentDesignItem
 )
-from .services import prepare_admin_appointment
+from .services import (
+    ScheduleBlockConflict, delete_schedule_block, prepare_admin_appointment, prepare_schedule_block,
+    schedule_blocks_for_profile,
+)
 
 @admin.register(Shop)
 class ShopAdmin(admin.ModelAdmin):
@@ -158,6 +161,103 @@ class AppointmentAdmin(admin.ModelAdmin):
         addons = obj.addons.all()
         return ", ".join([a.name for a in addons]) if addons else "無加購"
     get_addons.short_description = "追加項目"
+
+@admin.register(ScheduleBlock)
+class ScheduleBlockAdmin(admin.ModelAdmin):
+    list_display = ('title', 'provider', 'shop', 'start_time', 'end_time')
+    ordering = ('-start_time', '-pk')
+    list_filter = ('start_time',)
+    search_fields = ('title', 'provider__name')
+    fields = ('provider', 'start_time', 'end_time', 'title', 'memo', 'shop', 'created_by', 'created_at', 'updated_at')
+    readonly_fields = ('shop', 'created_by', 'created_at', 'updated_at')
+    actions = None
+
+    @staticmethod
+    def _profile(request: HttpRequest) -> Optional[UserProfile]:
+        return None if request.user.is_superuser else getattr(request.user, 'profile', None)
+
+    def _has_scope(self, request: HttpRequest, obj: Optional[ScheduleBlock] = None) -> bool:
+        if request.user.is_superuser:
+            return True
+        profile = self._profile(request)
+        if profile is None or (obj is not None and obj.shop_id != profile.shop_id):
+            return False
+        return profile.role == UserRole.MANAGER or (
+            profile.role == UserRole.STAFF and profile.provider_id is not None
+            and profile.provider.shop_id == profile.shop_id and (obj is None or obj.provider_id == profile.provider_id)
+        )
+
+    def get_queryset(self, request):
+        if not self._has_scope(request):
+            return super().get_queryset(request).none()
+        return schedule_blocks_for_profile(self._profile(request)).select_related(
+            'provider', 'shop', 'created_by',
+        ).order_by(*self.ordering)
+
+    def has_module_permission(self, request):
+        return self._has_scope(request) and super().has_module_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        return self._has_scope(request, obj) and super().has_view_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return self._has_scope(request) and super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        return self._has_scope(request, obj) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return self._has_scope(request, obj) and super().has_delete_permission(request, obj)
+
+    def get_form(self, request, obj=None, **kwargs):
+        base_form = super().get_form(request, obj, **kwargs)
+        profile = self._profile(request)
+
+        class ScheduleBlockForm(base_form):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                if 'provider' in self.fields:
+                    providers = self.fields['provider'].queryset
+                    if obj is not None:
+                        providers = providers.filter(shop_id=obj.shop_id)
+                    elif profile is not None:
+                        providers = providers.filter(shop_id=profile.shop_id)
+                    if profile is not None and profile.role == UserRole.STAFF:
+                        providers = providers.filter(pk=profile.provider_id)
+                        self.fields['provider'].initial = profile.provider_id
+                    self.fields['provider'].queryset = providers
+                if 'memo' in self.fields:
+                    self.fields['memo'].strip = False
+
+            def clean(self) -> dict:
+                data = super().clean()
+                if self.errors:
+                    return data
+                for field in ('start_time', 'end_time'):
+                    _, _, fraction = self.data.get(self.add_prefix(f'{field}_1'), '').strip().partition('.')
+                    if fraction.strip('0'):
+                        self.add_error(field, '請輸入整分鐘時間，秒與小數秒必須為 0。')
+                if self.errors:
+                    return data
+
+                try:
+                    self.instance = prepare_schedule_block(
+                        {**data, 'provider_id': data['provider'].pk}, profile=profile, block_id=self.instance.pk,
+                    )
+                except ScheduleBlockConflict as error:
+                    self.add_error('start_time', str(error))
+                except ValidationError as error:
+                    self.add_error(None, error)
+                else:
+                    if self.instance.pk is None:
+                        self.instance.created_by = request.user
+                return data
+
+        return ScheduleBlockForm
+
+    def delete_model(self, request, obj):
+        delete_schedule_block(obj.pk, profile=self._profile(request))
+
 
 @admin.register(ServiceRecord)
 class ServiceRecordAdmin(admin.ModelAdmin):
