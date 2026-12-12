@@ -14,23 +14,24 @@ from django.core.paginator import InvalidPage, Paginator
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils.dateparse import parse_datetime
 from django.utils.http import content_disposition_header
-from accounts.models import UserRole
+from accounts.models import UserProfile, UserRole
 from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin, check_shift_owner_fields
 from .availability import services_in_shop
 from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appointments
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import (
-    ShiftWriteError, build_dashboard_period, delete_appointment, delete_provider_shift, reorder_service_items,
-    save_provider_shift, save_provider_shift_batch,
+    ShiftWriteError, build_calendar_busy_blocks, build_dashboard_period, delete_appointment, delete_provider_shift,
+    reorder_service_items, save_provider_shift, save_provider_shift_batch,
 )
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
     AppointmentCreateSerializer, AppointmentDetailSerializer,
-    AdminCalendarAppointmentSerializer, 
+    AdminCalendarAppointmentSerializer, StaffCalendarAppointmentSerializer, StaffCalendarBusySerializer,
     AdminServiceItemSerializer, 
-    AdminProviderOptionSerializer, 
+    AdminProviderOptionSerializer, CalendarProviderOptionSerializer,
     AdminAppointmentWithRecordSerializer,
     AppointmentRecordQuerySerializer,
     ProviderServiceItemSerializer, ServiceReorderItemSerializer, ServiceReorderSerializer,
@@ -320,6 +321,36 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
             raise ValueError('provider_id 請使用正整數或 all。')
         return appointments.filter(provider_id=provider_id)
 
+    def _availability_appointments(self, profile: UserProfile) -> AppointmentQuerySet:
+        appointments = self.for_current_shop(Appointment.objects.all()).filter(
+            provider__shop_id=profile.shop_id, customer__shop_id=profile.shop_id,
+        )
+        provider_ids = self.request.query_params.getlist('provider_id')
+        if not provider_ids:
+            return appointments.filter(provider_id=profile.provider_id)
+        if len(provider_ids) != 1:
+            raise ValueError('provider_id 參數不可重複。')
+        provider_id = provider_ids[0]
+        if provider_id == 'all':
+            return appointments
+        digits = provider_id.lstrip('0')
+        if not digits or not provider_id.isascii() or not provider_id.isdecimal():
+            raise ValueError('provider_id 請使用正整數或 all。')
+        if len(digits) > 19 or int(digits) > 2**63 - 1:
+            return appointments.none()
+        return appointments.filter(provider_id=digits)
+
+    def _calendar_availability(self, profile: UserProfile, start: datetime.date, end: datetime.date) -> Response:
+        appointments = self._availability_appointments(profile)
+        own = appointments.filter(provider_id=profile.provider_id).for_calendar(start, end, shop_id=profile.shop_id)
+        busy = build_calendar_busy_blocks(appointments.exclude(provider_id=profile.provider_id), start, end)
+        events = [
+            *StaffCalendarAppointmentSerializer(own, many=True).data,
+            *StaffCalendarBusySerializer(busy, many=True).data,
+        ]
+        events.sort(key=lambda event: (parse_datetime(event['start_time']), event['provider_id']))
+        return Response(events, headers={'Cache-Control': 'private, no-store'})
+
     @action(detail=False, methods=['get'], url_path='calendar')
     def calendar_appointments(self, request):
         """1. 行事曆區間資料"""
@@ -327,6 +358,9 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
             start, end = parse_dashboard_date_range(
                 request.query_params.get('start_date'), request.query_params.get('end_date'),
             )
+            profile = request.user.profile
+            if profile.role == UserRole.STAFF and request.query_params.get('view') == 'availability':
+                return self._calendar_availability(profile, start, end)
             queryset = self._dashboard_appointments().for_calendar(start, end)
         except ValueError as error:
             return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
@@ -378,6 +412,7 @@ class AdminServiceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     業主後台專用：服務品項系統 CRUD（網域隔離）
     """
     serializer_class = AdminServiceItemSerializer
+    staff_actions = {'provider_options'}
     
     def get_queryset(self):
         return self.for_current_shop(ServiceItem.objects.all())\
@@ -398,6 +433,9 @@ class AdminServiceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='provider_options')
     def provider_options(self, request):
         queryset = self.for_current_shop(Provider.objects.all()).order_by('id')
+        if request.query_params.get('view') == 'availability':
+            serializer = CalendarProviderOptionSerializer(queryset.select_related('user_profile'), many=True)
+            return Response(serializer.data)
         serializer = AdminProviderOptionSerializer(queryset, many=True)
         return Response(serializer.data)
 

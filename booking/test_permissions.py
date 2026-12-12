@@ -138,7 +138,6 @@ class BookingPermissionTests(BookingFixtures, APITestCase):
             ('delete', f'/api/appointments/{self.own_appointment.pk}/'),
             ('patch', f'/api/appointments/{self.own_appointment.pk}/'),
             ('get', '/api/admin/services/'),
-            ('get', '/api/admin/services/provider_options/'),
             ('post', '/api/admin/appointments-records/'),
             ('delete', f'/api/admin/appointments-records/{self.own_appointment.pk}/'),
             ('post', '/api/admin/design-prices/'),
