@@ -1,20 +1,21 @@
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain
 from typing import Callable, Iterable, NamedTuple, Optional, Sequence
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
+from django.db.models import F, QuerySet
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 
 from accounts.models import UserProfile, UserRole
 from . import availability
 from .availability import (
-    OCCUPIED_STATUSES, SLOT_INTERVAL, TAIPEI, occupied_appointments, service_duration, services_in_shop,
-    validate_bookable_window,
+    OCCUPIED_STATUSES, SLOT_INTERVAL, TAIPEI, occupied_appointments, occupied_schedule_blocks,
+    service_duration, services_in_shop, validate_bookable_window,
 )
 from .managers import AppointmentQuerySet, REVENUE_STATUS
-from .models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord
+from .models import Appointment, Customer, Provider, ProviderShift, ScheduleBlock, ServiceItem, ServiceRecord
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
@@ -27,12 +28,37 @@ class CalendarBusyBlock(NamedTuple):
     end_time: datetime
 
 
-def build_calendar_busy_blocks(appointments: AppointmentQuerySet, start: date, end: date) -> list[CalendarBusyBlock]:
-    range_start = datetime.combine(start, time.min, TAIPEI)
-    range_end = datetime.combine(end + timedelta(days=1), time.min, TAIPEI)
+def _calendar_bounds(start: date, end: date) -> tuple[datetime, datetime]:
+    return datetime.combine(start, time.min, TAIPEI), datetime.combine(end + timedelta(days=1), time.min, TAIPEI)
+
+
+def schedule_blocks_for_profile(profile: Optional[UserProfile], *, include_coworkers: bool = False) -> QuerySet:
+    blocks = ScheduleBlock.objects.filter(provider__shop_id=F('shop_id'))
+    if profile is None:
+        return blocks
+    blocks = blocks.filter(shop_id=profile.shop_id)
+    if profile.role == UserRole.STAFF and not include_coworkers:
+        blocks = blocks.filter(provider_id=profile.provider_id)
+    return blocks
+
+
+def calendar_schedule_blocks(blocks: QuerySet, start: date, end: date) -> QuerySet:
+    range_start, range_end = _calendar_bounds(start, end)
+    return blocks.filter(start_time__lt=range_end, end_time__gt=range_start).select_related('provider').order_by(
+        'start_time', 'pk',
+    )
+
+
+def build_calendar_busy_blocks(
+    appointments: AppointmentQuerySet, start: date, end: date, *, schedule_blocks: QuerySet,
+) -> list[CalendarBusyBlock]:
+    range_start, range_end = _calendar_bounds(start, end)
+    fields = ('provider_id', 'provider__name', 'start_time', 'end_time')
     rows = appointments.filter(
         status__in=OCCUPIED_STATUSES, start_time__lt=range_end, end_time__gt=range_start,
-    ).order_by('provider_id', 'start_time').values_list('provider_id', 'provider__name', 'start_time', 'end_time')
+    ).values_list(*fields).union(
+        schedule_blocks.filter(start_time__lt=range_end, end_time__gt=range_start).values_list(*fields), all=True,
+    ).order_by('provider_id', 'start_time')
 
     minutes_per_slot = SLOT_INTERVAL // timedelta(minutes=1)
     merged: list[CalendarBusyBlock] = []
@@ -141,6 +167,111 @@ def _lock_providers(*provider_ids: int, shop_id: Optional[int] = None) -> dict[i
         providers = providers.filter(shop_id=shop_id)
     providers = providers.order_by('pk')
     return {provider.pk: provider for provider in providers}
+
+
+class ScheduleBlockConflict(Exception):
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _lock_schedule_block_profile(profile: Optional[UserProfile]) -> None:
+    if profile is None:
+        return  # Django Admin superuser
+    if not UserProfile.objects.select_for_update().filter(
+        pk=profile.pk, role=profile.role, shop_id=profile.shop_id, provider_id=profile.provider_id,
+    ).first():
+        raise PermissionDenied('行程管理權限已變更，請重新登入。')
+
+
+def _schedule_block_for_update(block_id: int, profile: Optional[UserProfile]) -> ScheduleBlock:
+    return get_object_or_404(schedule_blocks_for_profile(profile).select_for_update(of=('self',)), pk=block_id)
+
+
+def _validate_schedule_block_times(start: datetime, end: datetime) -> None:
+    errors = {}
+    for field, value in (('start_time', start), ('end_time', end)):
+        if value is None or value.utcoffset() is None:
+            errors[field] = '請提供含時區的時間。'
+        elif value.second or value.microsecond:
+            errors[field] = '請輸入整分鐘時間，秒與小數秒必須為 0。'
+    if errors:
+        raise ValidationError(errors)
+
+    try:
+        starts_at, ends_at = start.astimezone(TAIPEI), end.astimezone(TAIPEI)
+        starts_at_utc, ends_at_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    except OverflowError as error:
+        raise ValidationError({'end_time': '起訖時間超出可儲存範圍。'}) from error
+    if ends_at_utc <= starts_at_utc:
+        raise ValidationError({'end_time': '結束時間必須晚於開始時間。'})
+    ends_at_midnight = (ends_at.date() - starts_at.date()).days == 1 and ends_at.time() == time.min
+    if ends_at.date() != starts_at.date() and not ends_at_midnight:
+        raise ValidationError({'end_time': '個人行程必須在同一台北日內結束，最晚可設為次日 00:00。'})
+
+
+def prepare_schedule_block(
+    data: dict, *, profile: Optional[UserProfile], block_id: Optional[int] = None,
+) -> ScheduleBlock:
+    # The API service and Django Admin both hold an outer transaction through the save.
+    _lock_schedule_block_profile(profile)
+    block = ScheduleBlock() if block_id is None else _schedule_block_for_update(block_id, profile)
+    staff = profile is not None and profile.role == UserRole.STAFF
+    provider_id = data.get('provider_id', block.provider_id or (profile.provider_id if staff else None))
+    if staff and (provider_id is None or provider_id != profile.provider_id):
+        raise PermissionDenied('只能管理本人名下的個人行程。')
+    if provider_id is None:
+        raise ValidationError({'provider_id': '請選擇人員。'})
+
+    shop_id = block.shop_id or (profile.shop_id if profile is not None else None)
+    provider_ids = {provider_id} if block.provider_id is None else {provider_id, block.provider_id}
+    providers = _lock_providers(*provider_ids, shop_id=shop_id)
+    if len(providers) != len(provider_ids):
+        if staff:
+            raise PermissionDenied('只能管理本人名下的個人行程。')
+        raise Http404('找不到同店人員。')
+
+    block.provider = providers[provider_id]
+    block.shop_id = block.provider.shop_id
+    for field in ('start_time', 'end_time', 'title', 'memo'):
+        if field in data:
+            setattr(block, field, data[field])
+
+    _validate_schedule_block_times(block.start_time, block.end_time)
+    block.title = block.title.strip()
+    if not 1 <= len(block.title) <= ScheduleBlock._meta.get_field('title').max_length:
+        raise ValidationError({'title': '請輸入 1 至 120 字的事由。'})
+    if len(block.memo) > ScheduleBlock._meta.get_field('memo').max_length:
+        raise ValidationError({'memo': '備註最多 2000 字。'})
+
+    if occupied_appointments(provider_id, block.start_time, block.end_time).exists():
+        raise ScheduleBlockConflict('appointment_conflict', '此時段與既有預約重疊，請調整開始或結束時間。')
+    overlapping = occupied_schedule_blocks(block.shop_id, provider_id, block.start_time, block.end_time)
+    if overlapping.exclude(pk=block.pk).exists():
+        raise ScheduleBlockConflict('schedule_block_conflict', '此時段與既有個人行程重疊，請調整開始或結束時間。')
+    return block
+
+
+@transaction.atomic
+def save_schedule_block(
+    data: dict, *, profile: UserProfile, user_id: int, block_id: Optional[int] = None,
+) -> ScheduleBlock:
+    block = prepare_schedule_block(data, profile=profile, block_id=block_id)
+    if block_id is None:
+        block.created_by_id = user_id
+        block.save()
+    else:
+        block.save(update_fields=('provider', 'start_time', 'end_time', 'title', 'memo', 'updated_at'))
+    return block
+
+
+@transaction.atomic
+def delete_schedule_block(block_id: int, *, profile: Optional[UserProfile]) -> None:
+    _lock_schedule_block_profile(profile)
+    block = _schedule_block_for_update(block_id, profile)
+    if not _lock_providers(block.provider_id, shop_id=block.shop_id):
+        raise Http404('找不到同店人員。')
+    block.delete()
 
 
 class ShiftWriteError(Exception):
@@ -271,14 +402,14 @@ def _get_appointment_for_update(
 
 def _check_overlap(
     provider_id: int, start_time: datetime, end_time: datetime, status: str,
-    *, appointment_id: Optional[int] = None,
+    *, shop_id: int, appointment_id: Optional[int] = None,
 ) -> None:
     if status not in OCCUPIED_STATUSES:
         return
     occupied = occupied_appointments(provider_id, start_time, end_time)
     if appointment_id is not None:
         occupied = occupied.exclude(pk=appointment_id)
-    if occupied.exists():
+    if occupied.exists() or occupied_schedule_blocks(shop_id, provider_id, start_time, end_time).exists():
         raise ValidationError({'start_time': SLOT_CONFLICT_MESSAGE})
 
 
@@ -364,7 +495,7 @@ def create_booking(data: dict) -> Appointment:
     start_time = data['start_time']
     end_time = _end_time(start_time, services, addons)
     validate_bookable_window(provider, start_time, end_time)
-    _check_overlap(provider.pk, start_time, end_time, 'PENDING')
+    _check_overlap(provider.pk, start_time, end_time, 'PENDING', shop_id=provider.shop_id)
 
     customer = _save_customer(provider.shop_id, data)
     appointment = Appointment.objects.create(
@@ -396,7 +527,9 @@ def _update_appointment(
             changes['final_price'] = _estimate_price(services, addons)
         changes['end_time'] = end_time
 
-        _check_overlap(provider_id, start_time, end_time, status, appointment_id=appointment.pk)
+        _check_overlap(
+            provider_id, start_time, end_time, status, shop_id=appointment.shop_id, appointment_id=appointment.pk,
+        )
 
     if changes:
         for field, value in changes.items():
@@ -472,7 +605,9 @@ def prepare_admin_appointment(appointment_id: Optional[int], data: dict) -> date
         raise ValidationError({'services': '服務與加購項目必須屬於預約店家。'})
 
     end_time = _end_time(data['start_time'], services, addons)
-    _check_overlap(provider_id, data['start_time'], end_time, data['status'], appointment_id=appointment_id)
+    _check_overlap(
+        provider_id, data['start_time'], end_time, data['status'], shop_id=shop_id, appointment_id=appointment_id,
+    )
     return end_time
 
 

@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models, transaction
 import datetime
 from django.utils import timezone
@@ -176,6 +177,39 @@ class Appointment(models.Model):
     def sync_end_time(self):
         self.end_time = self.calculate_end_time()
         self.save(update_fields=['end_time'])
+
+class ScheduleBlock(models.Model):
+    """人員的個人行程與占用時段。"""
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='schedule_blocks')
+    provider = models.ForeignKey(Provider, on_delete=models.CASCADE, related_name='schedule_blocks')
+    start_time = models.DateTimeField(verbose_name="開始時間")
+    end_time = models.DateTimeField(verbose_name="結束時間")
+    title = models.CharField(max_length=120, verbose_name="事由")
+    memo = models.TextField(max_length=2000, blank=True, default='', verbose_name="備註")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='created_schedule_blocks', verbose_name="建立者",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "個人行程"
+        verbose_name_plural = "個人行程"
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(end_time__gt=models.F('start_time')),
+                name='schedule_block_end_after_start',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['shop', 'provider', 'start_time']),
+            models.Index(fields=['shop', 'start_time']),
+        ]
+
+    def __str__(self):
+        return self.title
+
 
 class ServiceRecord(models.Model):
     """施作紀錄與材料追蹤"""

@@ -2,14 +2,15 @@
 import datetime
 import logging
 from collections.abc import Mapping
-from typing import Optional
-from rest_framework import viewsets, status
+from typing import Optional, Union
+from rest_framework import mixins, viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import IntegerField
 from rest_framework.utils.urls import remove_query_param, replace_query_param
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.paginator import InvalidPage, Paginator
 from django.db import transaction
 from django.http import HttpResponse
@@ -23,13 +24,16 @@ from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appoin
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
 from .services import (
-    ShiftWriteError, build_calendar_busy_blocks, build_dashboard_period, delete_appointment, delete_provider_shift,
-    reorder_service_items, save_provider_shift, save_provider_shift_batch,
+    ScheduleBlockConflict, ShiftWriteError, build_calendar_busy_blocks, build_dashboard_period,
+    calendar_schedule_blocks, delete_appointment, delete_provider_shift, delete_schedule_block,
+    reorder_service_items, save_provider_shift, save_provider_shift_batch, save_schedule_block,
+    schedule_blocks_for_profile,
 )
 from .serializers import (
     ProviderSerializer, ProviderShiftSerializer, BatchProviderShiftSerializer,
     AppointmentCreateSerializer, AppointmentDetailSerializer,
     AdminCalendarAppointmentSerializer, StaffCalendarAppointmentSerializer, StaffCalendarBusySerializer,
+    CalendarScheduleBlockSerializer, ScheduleBlockSerializer, ScheduleBlockWriteSerializer,
     AdminServiceItemSerializer, 
     AdminProviderOptionSerializer, CalendarProviderOptionSerializer,
     AdminAppointmentWithRecordSerializer,
@@ -40,6 +44,7 @@ from .serializers import (
 from notifications.services.line_service import notify_new_appointment_to_group
 
 logger = logging.getLogger(__name__)
+PRIVATE_NO_STORE = {'Cache-Control': 'private, no-store'}
 
 class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
@@ -306,6 +311,79 @@ class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
 
         transaction.on_commit(send_notification, using=appointment._state.db)
 
+class ScheduleBlockViewSet(ShopAccessMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    serializer_class = ScheduleBlockSerializer
+    staff_actions = {'list', 'retrieve', 'create', 'partial_update', 'destroy'}
+    lookup_value_regex = '[0-9]{1,19}'
+
+    def get_queryset(self):
+        return schedule_blocks_for_profile(self.request.user.profile).select_related('provider')
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if 'pk' in kwargs and not 0 < int(kwargs['pk']) <= 2**63 - 1:
+            raise NotFound()
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = PRIVATE_NO_STORE['Cache-Control']
+        return response
+
+    def handle_exception(self, exc):
+        if isinstance(exc, ScheduleBlockConflict):
+            return Response({'code': exc.code, 'detail': str(exc)}, status=status.HTTP_409_CONFLICT)
+        if isinstance(exc, DjangoValidationError):
+            exc = ValidationError(exc.message_dict)
+        return super().handle_exception(exc)
+
+    def list(self, request: Request, *args, **kwargs) -> Response:
+        query = request.query_params
+        profile = request.user.profile
+        try:
+            for field in ('start_date', 'end_date', 'provider_id'):
+                if len(query.getlist(field)) > 1:
+                    raise ValueError(f'{field} 參數不可重複。')
+            start, end = parse_dashboard_date_range(query.get('start_date'), query.get('end_date'))
+        except ValueError as error:
+            raise ValidationError({'detail': str(error)}) from error
+        blocks = self.get_queryset()
+        raw_provider_id = query.get('provider_id', 'all')
+        if raw_provider_id != 'all':
+            digits = raw_provider_id.lstrip('0')
+            if not digits or not digits.isascii() or not digits.isdecimal() or len(digits) > 19:
+                raise ValidationError({'provider_id': ['請使用正整數或 all。']})
+            provider_id = int(digits)
+            if provider_id > 2**63 - 1:
+                raise ValidationError({'provider_id': ['人員 ID 超出範圍。']})
+            if profile.role == UserRole.STAFF and provider_id != profile.provider_id:
+                raise PermissionDenied('只能查詢本人名下的個人行程。')
+            if profile.role == UserRole.MANAGER and not Provider.objects.filter(
+                pk=provider_id, shop_id=profile.shop_id,
+            ).exists():
+                raise NotFound('找不到同店人員。')
+            blocks = blocks.filter(provider_id=provider_id)
+        return Response(self.get_serializer(calendar_schedule_blocks(blocks, start, end), many=True).data)
+
+    def create(self, request: Request, *args, **kwargs) -> Response:
+        data = ScheduleBlockWriteSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        block = save_schedule_block(data.validated_data, profile=request.user.profile, user_id=request.user.pk)
+        return Response(self.get_serializer(block).data, status=status.HTTP_201_CREATED)
+
+    def partial_update(self, request: Request, *args, **kwargs) -> Response:
+        block_id = self.get_object().pk
+        data = ScheduleBlockWriteSerializer(data=request.data, partial=True)
+        data.is_valid(raise_exception=True)
+        block = save_schedule_block(
+            data.validated_data, profile=request.user.profile, user_id=request.user.pk, block_id=block_id,
+        )
+        return Response(self.get_serializer(block).data)
+
+    def destroy(self, request: Request, pk: str, **kwargs) -> Response:
+        delete_schedule_block(int(pk), profile=request.user.profile)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
     """
     業主管理後台核心 API
@@ -321,51 +399,78 @@ class MerchantAdminViewSet(ShopAccessMixin, viewsets.ViewSet):
             raise ValueError('provider_id 請使用正整數或 all。')
         return appointments.filter(provider_id=provider_id)
 
-    def _availability_appointments(self, profile: UserProfile) -> AppointmentQuerySet:
-        appointments = self.for_current_shop(Appointment.objects.all()).filter(
-            provider__shop_id=profile.shop_id, customer__shop_id=profile.shop_id,
-        )
+    def _availability_provider_id(self, profile: UserProfile) -> Union[int, str, None]:
         provider_ids = self.request.query_params.getlist('provider_id')
         if not provider_ids:
-            return appointments.filter(provider_id=profile.provider_id)
+            return profile.provider_id
         if len(provider_ids) != 1:
             raise ValueError('provider_id 參數不可重複。')
         provider_id = provider_ids[0]
         if provider_id == 'all':
-            return appointments
+            return provider_id
         digits = provider_id.lstrip('0')
         if not digits or not provider_id.isascii() or not provider_id.isdecimal():
             raise ValueError('provider_id 請使用正整數或 all。')
         if len(digits) > 19 or int(digits) > 2**63 - 1:
-            return appointments.none()
-        return appointments.filter(provider_id=digits)
+            return None
+        return int(digits)
 
-    def _calendar_availability(self, profile: UserProfile, start: datetime.date, end: datetime.date) -> Response:
-        appointments = self._availability_appointments(profile)
+    def _calendar_availability(
+        self, profile: UserProfile, start: datetime.date, end: datetime.date, *, include_blocks: bool,
+    ) -> Response:
+        provider_id = self._availability_provider_id(profile)
+        if provider_id is None:
+            return Response([], headers=PRIVATE_NO_STORE)
+        appointments = self.for_current_shop(Appointment.objects.all()).filter(
+            provider__shop_id=profile.shop_id, customer__shop_id=profile.shop_id,
+        )
+        blocks = schedule_blocks_for_profile(profile, include_coworkers=True)
+        if provider_id != 'all':
+            appointments = appointments.filter(provider_id=provider_id)
+            blocks = blocks.filter(provider_id=provider_id)
         own = appointments.filter(provider_id=profile.provider_id).for_calendar(start, end, shop_id=profile.shop_id)
-        busy = build_calendar_busy_blocks(appointments.exclude(provider_id=profile.provider_id), start, end)
+        busy = build_calendar_busy_blocks(
+            appointments.exclude(provider_id=profile.provider_id), start, end,
+            schedule_blocks=blocks.exclude(provider_id=profile.provider_id),
+        )
         events = [
             *StaffCalendarAppointmentSerializer(own, many=True).data,
             *StaffCalendarBusySerializer(busy, many=True).data,
         ]
+        if include_blocks:
+            own_blocks = calendar_schedule_blocks(blocks.filter(provider_id=profile.provider_id), start, end)
+            events.extend(CalendarScheduleBlockSerializer(own_blocks, many=True).data)
         events.sort(key=lambda event: (parse_datetime(event['start_time']), event['provider_id']))
-        return Response(events, headers={'Cache-Control': 'private, no-store'})
+        return Response(events, headers=PRIVATE_NO_STORE)
 
     @action(detail=False, methods=['get'], url_path='calendar')
     def calendar_appointments(self, request):
         """1. 行事曆區間資料"""
+        include_blocks = request.query_params.get('include_blocks') == '1'
         try:
             start, end = parse_dashboard_date_range(
                 request.query_params.get('start_date'), request.query_params.get('end_date'),
             )
             profile = request.user.profile
             if profile.role == UserRole.STAFF and request.query_params.get('view') == 'availability':
-                return self._calendar_availability(profile, start, end)
+                return self._calendar_availability(profile, start, end, include_blocks=include_blocks)
             queryset = self._dashboard_appointments().for_calendar(start, end)
         except ValueError as error:
             return Response({'error': str(error)}, status=status.HTTP_400_BAD_REQUEST)
-        serializer = AdminCalendarAppointmentSerializer(queryset, many=True)
-        return Response(serializer.data)
+        appointments = AdminCalendarAppointmentSerializer(queryset, many=True).data
+        if not include_blocks:
+            return Response(appointments)
+
+        blocks = schedule_blocks_for_profile(profile)
+        provider_id = request.query_params.get('provider_id', 'all')
+        if provider_id != 'all':
+            blocks = blocks.filter(provider_id=provider_id)
+        events = [
+            *appointments,
+            *CalendarScheduleBlockSerializer(calendar_schedule_blocks(blocks, start, end), many=True).data,
+        ]
+        events.sort(key=lambda event: parse_datetime(event['start_time']))
+        return Response(events, headers=PRIVATE_NO_STORE)
 
     @action(detail=False, methods=['get'], url_path='appointments/export')
     def appointment_export(self, request: Request) -> HttpResponse:

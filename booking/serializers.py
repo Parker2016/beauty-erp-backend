@@ -1,3 +1,5 @@
+import re
+from collections.abc import Mapping
 from datetime import date
 from typing import Callable
 
@@ -12,7 +14,7 @@ from .availability import TAIPEI, breaks_within_shift, parse_break_times
 from .managers import parse_taipei_date_bound
 from .models import (
     Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
-    DesignPriceItem, Provider, ProviderShift, ServiceItem, ServiceRecord,
+    DesignPriceItem, Provider, ProviderShift, ScheduleBlock, ServiceItem, ServiceRecord,
 )
 from .services import CalendarBusyBlock, create_booking, update_booking, update_appointment_record
 
@@ -167,6 +169,69 @@ class StaffCalendarBusySerializer(serializers.Serializer):
 
     def get_event_key(self, block: CalendarBusyBlock) -> str:
         return f'busy:{block.provider_id}:{block.start_time.isoformat()}'
+
+
+class CalendarScheduleBlockSerializer(serializers.ModelSerializer):
+    kind = serializers.ReadOnlyField(default='block')
+    event_key = serializers.SerializerMethodField()
+    provider_id = serializers.IntegerField(read_only=True)
+    provider_name = serializers.CharField(source='provider.name', read_only=True)
+    start_time = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+    end_time = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+    can_edit = serializers.ReadOnlyField(default=True)
+
+    class Meta:
+        model = ScheduleBlock
+        fields = ('id', 'kind', 'event_key', 'provider_id', 'provider_name', 'start_time', 'end_time',
+                  'title', 'memo', 'can_edit')
+
+    def get_event_key(self, block: ScheduleBlock) -> str:
+        return f'block:{block.pk}'
+
+
+class ScheduleBlockSerializer(CalendarScheduleBlockSerializer):
+    shop_id = serializers.IntegerField(read_only=True)
+    created_by_id = serializers.IntegerField(read_only=True)
+    created_at = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+    updated_at = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+
+    class Meta(CalendarScheduleBlockSerializer.Meta):
+        fields = (*CalendarScheduleBlockSerializer.Meta.fields, 'shop_id', 'created_by_id', 'created_at', 'updated_at')
+
+
+class ScheduleBlockDateTimeField(serializers.DateTimeField):
+    timestamp_pattern = re.compile(
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]'
+        r'(?::[0-5][0-9](?:\.([0-9]+))?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])',
+    )
+
+    def to_internal_value(self, value):
+        match = self.timestamp_pattern.fullmatch(value) if isinstance(value, str) else None
+        if match is None:
+            raise serializers.ValidationError('請提供含時區的 ISO 8601 時間。')
+        if match[1] and match[1].strip('0'):
+            raise serializers.ValidationError('請輸入整分鐘時間，秒與小數秒必須為 0。')
+        return super().to_internal_value(value)
+
+
+class ScheduleBlockWriteSerializer(serializers.Serializer):
+    provider_id = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
+    start_time = ScheduleBlockDateTimeField(default_timezone=TAIPEI)
+    end_time = ScheduleBlockDateTimeField(default_timezone=TAIPEI)
+    title = serializers.CharField(max_length=ScheduleBlock._meta.get_field('title').max_length)
+    memo = serializers.CharField(
+        max_length=ScheduleBlock._meta.get_field('memo').max_length, required=False, allow_blank=True,
+        trim_whitespace=False,
+    )
+
+    def to_internal_value(self, data):
+        if isinstance(data, Mapping):
+            errors = {field: ['此欄位不可寫入。'] for field in sorted(data.keys() - self.fields.keys())}
+            errors.update({field: ['請輸入文字。'] for field in ('title', 'memo')
+                           if field in data and not isinstance(data[field], str)})
+            if errors:
+                raise serializers.ValidationError(errors)
+        return super().to_internal_value(data)
 
 
 class AdminProviderOptionSerializer(serializers.ModelSerializer):

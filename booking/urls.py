@@ -1,7 +1,7 @@
 from django.urls import path, include
 from rest_framework.routers import APIRootView, DefaultRouter
 from accounts.permissions import IsShopManager
-from .views import ProviderViewSet, ProviderShiftViewSet, AppointmentViewSet, MerchantAdminViewSet, AdminServiceItemViewSet, AdminAppointmentRecordViewSet, DesignPriceItemViewSet, AppointmentDesignQuoteViewSet
+from .views import ProviderViewSet, ProviderShiftViewSet, AppointmentViewSet, MerchantAdminViewSet, AdminServiceItemViewSet, AdminAppointmentRecordViewSet, DesignPriceItemViewSet, AppointmentDesignQuoteViewSet, ScheduleBlockViewSet
 
 class BookingAPIRootView(APIRootView):
     permission_classes = (IsShopManager,)
@@ -16,6 +16,7 @@ router.register(r'providers', ProviderViewSet, basename='provider')
 router.register(r'admin/shifts', ProviderShiftViewSet, basename='provider-shift')
 router.register(r'appointments', AppointmentViewSet, basename='appointment')
 router.register(r'admin/appointments-records', AdminAppointmentRecordViewSet, basename='admin-appointments-records')
+router.register(r'admin/schedule-blocks', ScheduleBlockViewSet, basename='schedule-block')
 router.register(r'admin', MerchantAdminViewSet, basename='merchant-admin')
 router.register(r'admin/services', AdminServiceItemViewSet, basename='admin-services')
 router.register(r'admin/design-prices', DesignPriceItemViewSet, basename='admin-design-prices')
