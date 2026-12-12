@@ -117,7 +117,6 @@ class Appointment(models.Model):
     STATUS_CHOICES = [
         ('PENDING', '待確認'),
         ('CONFIRMED', '已確認'),
-        ('COMPLETED', '已完成'),
         ('CANCELLED', '已取消'),
     ]
 
@@ -142,6 +141,14 @@ class Appointment(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     objects = AppointmentQuerySet.as_manager()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(status__in=('PENDING', 'CONFIRMED', 'CANCELLED')),
+                name='appointment_valid_status',
+            ),
+        ]
     
     @property
     def is_cancellable(self):

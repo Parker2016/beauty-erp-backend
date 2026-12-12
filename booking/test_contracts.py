@@ -181,7 +181,7 @@ class BookingContractTests(BookingFixtures, APITestCase):
             start = parse_datetime(timestamp)
             appointments.append(Appointment.objects.create(
                 shop=self.shop, provider=self.provider, customer=customer,
-                start_time=start, end_time=start + timedelta(hours=1), final_price=amount,
+                start_time=start, end_time=start + timedelta(hours=1), final_price=amount, status='CONFIRMED',
             ))
         self.authenticate()
 
@@ -240,13 +240,14 @@ class BookingContractTests(BookingFixtures, APITestCase):
         expected = {'total': 0, 'by_payment_method': {'CASH': 0, 'TRANSFER': 0, 'UNCLASSIFIED': 0},
                     'by_service_category': {'NAIL': 0, 'EAR': 0}}
         for name, main, addons, amount, state, method, ear_amount in (
-            ('純美甲', [self.service], [self.addon], 121, 'PENDING', 'CASH', 0),
-            ('純采耳', [ear], [], 499, 'COMPLETED', 'TRANSFER', 499),
+            ('純美甲', [self.service], [self.addon], 121, 'CONFIRMED', 'CASH', 0),
+            ('純采耳', [ear], [], 499, 'CONFIRMED', 'TRANSFER', 499),
             ('混合折扣', [self.service, ear], [self.addon], 1001, 'CONFIRMED', None, 294),
             ('零定價混合', [free_nail, free_ear], [free_addon], 5, 'CONFIRMED', 'CASH', 2),
             ('無服務歷史單', [], [], 63, 'CONFIRMED', None, 0),
-            ('負額半元進位', [free_nail, free_ear], [], -1, 'COMPLETED', 'TRANSFER', -1),
+            ('負額半元進位', [free_nail, free_ear], [], -1, 'CONFIRMED', 'TRANSFER', -1),
             ('未定價', [ear], [], None, 'CONFIRMED', 'TRANSFER', 0),
+            ('待確認', [self.service, ear], [], 888, 'PENDING', 'TRANSFER', 0),
             ('已取消', [ear], [], 999, 'CANCELLED', 'CASH', 0),
         ):
             with self.subTest(name=name):
@@ -257,18 +258,21 @@ class BookingContractTests(BookingFixtures, APITestCase):
                 )
                 appointment.services.set(main)
                 appointment.addons.set(addons)
-                recognized = (amount or 0) if state != 'CANCELLED' else 0
+                recognized = (amount or 0) if state == 'CONFIRMED' else 0
                 expected['total'] += recognized
                 expected['by_payment_method'][method or 'UNCLASSIFIED'] += recognized
                 expected['by_service_category']['EAR'] += ear_amount
                 expected['by_service_category']['NAIL'] += recognized - ear_amount
 
-                response = self.client.get('/api/admin/stats/', params)
+                with patch('booking.managers.timezone.now', return_value=parse_datetime(self.start)):
+                    response = self.client.get('/api/admin/stats/', params)
                 self.assertEqual(response.status_code, status.HTTP_200_OK)
                 self.assertEqual(response.json()['period']['revenue'], expected)
+                self.assertEqual(response.json()['revenue'], dict.fromkeys(('today', 'week', 'month'), expected['total']))
 
         period = response.json()['period']
-        self.assertEqual(period['counts'], {'total': 8, 'confirmed': 4, 'pending': 1})
+        self.assertEqual(period['counts'], {'total': 9, 'confirmed': 7, 'pending': 1})
+        self.assertEqual(response.json()['today_counts'], period['counts'])
         for field in ('by_payment_method', 'by_service_category'):
             self.assertEqual(sum(period['revenue'][field].values()), period['revenue']['total'])
 

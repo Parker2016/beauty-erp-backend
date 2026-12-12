@@ -67,6 +67,17 @@ class AppointmentExportTests(BookingFixtures, APITestCase):
         )
         return quote
 
+    def test_exports_all_three_status_labels_in_csv_and_xlsx(self):
+        customer = Customer.objects.create(shop=self.shop, name='Guest')
+        for state in ('PENDING', 'CONFIRMED', 'CANCELLED'):
+            self.create_appointment(customer, status=state)
+        self.authenticate()
+
+        for file_format, read_rows in (('csv', self.read_csv), ('xlsx', self.read_xlsx)):
+            with self.subTest(file_format=file_format):
+                response = self.client.get(self.path, {**self.params, 'file_format': file_format})
+                self.assertEqual([row['預約狀態'] for row in read_rows(response)], ['待確認', '已確認', '已取消'])
+
     def test_exports_all_columns_and_three_service_categories(self):
         appointment = self.make_appointment()
         customer = appointment.customer

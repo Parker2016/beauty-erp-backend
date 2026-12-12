@@ -1,0 +1,89 @@
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from django.db import IntegrityError, connections, transaction
+from django.db.migrations.executor import MigrationExecutor
+from django.test import SimpleTestCase, override_settings
+from django.utils.dateparse import parse_datetime
+
+from booking.models import Appointment
+from booking.services import build_dashboard_period
+
+
+@override_settings(MIGRATION_MODULES={})
+class BookingMigrationTests(SimpleTestCase):
+    db_alias = 'booking_migration_test'
+
+    def setUp(self):
+        super().setUp()
+        # Start with an empty database so tests can reach historical states before irreversible operations.
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        connections.databases[self.db_alias] = {
+            **connections['default'].settings_dict,
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': str(Path(directory.name) / 'migrations.sqlite3'),
+            'OPTIONS': {},
+        }
+        self.addCleanup(connections.databases.pop, self.db_alias)
+        self.db = connections[self.db_alias]
+        self.addCleanup(connections.__delitem__, self.db_alias)
+        self.addCleanup(self.db.close)
+
+    def migrate(self, name):
+        target = [('booking', name)]
+        executor = MigrationExecutor(self.db)
+        executor.migrate(target)
+        return executor.loader.project_state(target).apps
+
+    def test_migration_defaults_historical_services_and_addons_to_zero(self):
+        apps = self.migrate('0014_appointment_payment_method')
+        shop = apps.get_model('booking', 'Shop').objects.using(self.db_alias).create(name='Historical shop')
+        items = apps.get_model('booking', 'ServiceItem').objects.using(self.db_alias)
+        items.create(shop=shop, name='Historical service', price=1000, duration_minutes=60)
+        items.create(shop=shop, name='Historical addon', price=200, duration_minutes=30,
+                     is_addon=True, category='ADDON')
+
+        apps = self.migrate('0015_serviceitem_sort_order')
+        current = apps.get_model('booking', 'ServiceItem').objects.using(self.db_alias)
+        self.assertEqual(list(current.order_by('pk').values_list('is_addon', 'sort_order')), [(False, 0), (True, 0)])
+
+    def test_completed_appointments_keep_historical_revenue_after_both_migrations(self):
+        apps = self.migrate('0015_serviceitem_sort_order')
+        shop = apps.get_model('booking', 'Shop').objects.using(self.db_alias).create(name='Historical shop')
+        provider = apps.get_model('booking', 'Provider').objects.using(self.db_alias).create(shop=shop, name='Stylist')
+        customer = apps.get_model('booking', 'Customer').objects.using(self.db_alias).create(shop=shop, name='Guest')
+        appointments = apps.get_model('booking', 'Appointment').objects.using(self.db_alias)
+        start = parse_datetime('2025-04-15T10:00:00+08:00')
+        end = parse_datetime('2025-04-15T11:00:00+08:00')
+        updated = parse_datetime('2025-04-13T20:30:00+08:00')
+        for state, amount in (('COMPLETED', 1800), ('CONFIRMED', 1200), ('PENDING', 900), ('CANCELLED', 400)):
+            appointments.create(
+                shop=shop, provider=provider, customer=customer, status=state, final_price=amount,
+                payment_method='TRANSFER', start_time=start, end_time=end,
+            )
+        appointments.update(updated_at=updated)
+        preserved_fields = ('id', 'final_price', 'payment_method', 'start_time', 'end_time', 'updated_at')
+        before = list(appointments.order_by('pk').values_list(*preserved_fields))
+
+        apps = self.migrate('0016_convert_completed_appointments')
+        converted = apps.get_model('booking', 'Appointment').objects.using(self.db_alias)
+        self.assertEqual(list(converted.order_by('pk').values_list('status', flat=True)),
+                         ['CONFIRMED', 'CONFIRMED', 'PENDING', 'CANCELLED'])
+        self.assertEqual(list(converted.order_by('pk').values_list(*preserved_fields)), before)
+
+        self.migrate('0017_restrict_appointment_status')
+        current = Appointment.objects.using(self.db_alias)
+        self.assertEqual(list(current.order_by('pk').values_list(*preserved_fields)), before)
+        self.assertEqual(list(current.order_by('pk').values_list('status', flat=True)),
+                         ['CONFIRMED', 'CONFIRMED', 'PENDING', 'CANCELLED'])
+        with self.assertRaises(IntegrityError), transaction.atomic(using=self.db_alias):
+            current.filter(pk=before[0][0]).update(status='COMPLETED')
+        day = date(2025, 4, 15)
+        period = build_dashboard_period(current, day.replace(day=1), day.replace(day=30))
+        self.assertEqual(period['revenue'], {
+            'total': 3000, 'by_payment_method': {'CASH': 0, 'TRANSFER': 3000, 'UNCLASSIFIED': 0},
+            'by_service_category': {'NAIL': 3000, 'EAR': 0},
+        })
+        self.assertEqual(current.get_dashboard_stats(day)['revenue'], {'today': 3000, 'week': 3000, 'month': 3000})

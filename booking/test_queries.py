@@ -102,6 +102,7 @@ class BookingQueryTests(BookingFixtures, APITestCase):
                 appointment = Appointment.objects.create(
                     shop=self.shop, provider=self.provider, customer=first.customer,
                     start_time=first.start_time, end_time=first.end_time, final_price=first.final_price,
+                    status='CONFIRMED',
                 )
                 appointment.services.add(self.service)
                 appointment.addons.add(self.addon)

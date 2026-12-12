@@ -1,11 +1,6 @@
-from unittest import skipIf
 from unittest.mock import patch
 
-from django.conf import settings
 from django.contrib.auth.models import Permission, User
-from django.db import connection
-from django.db.migrations.executor import MigrationExecutor
-from django.test import TransactionTestCase
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -187,27 +182,3 @@ class ServiceOrderingTests(BookingFixtures, APITestCase):
                          status.HTTP_302_FOUND)
         foreign.refresh_from_db()
         self.assertEqual(foreign.sort_order, 8)
-
-
-@skipIf(settings.MIGRATION_MODULES.get('booking', 'booking.migrations') is None, 'Requires Django migrations')
-class ServiceSortOrderMigrationTests(TransactionTestCase):
-    def test_migration_defaults_historical_services_and_addons_to_zero(self):
-        before = [('booking', '0014_appointment_payment_method')]
-        after = [('booking', '0015_serviceitem_sort_order')]
-        executor = MigrationExecutor(connection)
-        latest = executor.loader.graph.leaf_nodes()
-        try:
-            executor.migrate(before)
-            apps = executor.loader.project_state(before).apps
-            shop = apps.get_model('booking', 'Shop').objects.create(name='Historical shop')
-            items = apps.get_model('booking', 'ServiceItem').objects
-            main = items.create(shop=shop, name='Historical service', price=1000, duration_minutes=60)
-            addon = items.create(shop=shop, name='Historical addon', price=200, duration_minutes=30,
-                                 is_addon=True, category='ADDON')
-            executor = MigrationExecutor(connection)
-            executor.migrate(after)
-            current = executor.loader.project_state(after).apps.get_model('booking', 'ServiceItem')
-            self.assertEqual(list(current.objects.filter(pk__in=[main.pk, addon.pk]).order_by('pk')
-                                  .values_list('is_addon', 'sort_order')), [(False, 0), (True, 0)])
-        finally:
-            MigrationExecutor(connection).migrate(latest)

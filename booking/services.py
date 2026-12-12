@@ -13,7 +13,7 @@ from .availability import (
     OCCUPIED_STATUSES, occupied_appointments, service_duration, services_in_shop,
     validate_bookable_window,
 )
-from .managers import AppointmentQuerySet, REVENUE_STATUSES
+from .managers import AppointmentQuerySet, REVENUE_STATUS
 from .models import Appointment, Customer, Provider, ProviderShift, ServiceItem, ServiceRecord
 
 
@@ -62,7 +62,7 @@ def build_dashboard_period(appointments: AppointmentQuerySet, start: date, end: 
         counts['total'] += 1
         if appointment.status in ('CONFIRMED', 'PENDING'):
             counts[appointment.status.lower()] += 1
-        if appointment.status not in REVENUE_STATUSES or not appointment.final_price:
+        if appointment.status != REVENUE_STATUS or not appointment.final_price:
             continue
 
         amount = appointment.final_price
