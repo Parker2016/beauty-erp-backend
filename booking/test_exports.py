@@ -229,14 +229,16 @@ class AppointmentExportTests(BookingFixtures, APITestCase):
         UserProfile.objects.filter(user=self.user).update(provider=None)
         staff = User.objects.create_user('export-staff')
         profile = UserProfile.objects.create(user=staff, shop=self.shop, provider=self.provider, role=UserRole.STAFF)
-        params = {**self.params, 'file_format': 'csv', 'shop_id': other_shop.pk}
+        params = {**self.params, 'shop_id': other_shop.pk, 'view': 'availability'}
         for user, all_ids, coworker_ids in ((self.user, [own.pk, colleague.pk], [colleague.pk]), (staff, [own.pk], [])):
             self.client.force_authenticate(user=user)
             for provider, expected in (('all', all_ids), (self.provider.pk, [own.pk]),
                                        (coworker.pk, coworker_ids), (other_provider.pk, [])):
-                with self.subTest(user=user.username, provider=provider):
-                    rows = self.read_csv(self.client.get(self.path, {**params, 'provider_id': provider}))
-                    self.assertEqual([int(row['預約編號']) for row in rows], expected)
+                for file_format, read_rows in (('csv', self.read_csv), ('xlsx', self.read_xlsx)):
+                    with self.subTest(user=user.username, provider=provider, file_format=file_format):
+                        response = self.client.get(self.path, {**params, 'provider_id': provider, 'file_format': file_format})
+                        rows = read_rows(response)
+                        self.assertEqual([int(row['預約編號']) for row in rows], expected)
         for provider in (None, other_provider):
             profile.provider = provider
             profile.save(update_fields=['provider'])

@@ -1,6 +1,6 @@
 from datetime import date, datetime, time, timedelta
 from itertools import chain
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Iterable, NamedTuple, Optional, Sequence
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
@@ -10,7 +10,7 @@ from django.shortcuts import get_object_or_404
 from accounts.models import UserProfile, UserRole
 from . import availability
 from .availability import (
-    OCCUPIED_STATUSES, occupied_appointments, service_duration, services_in_shop,
+    OCCUPIED_STATUSES, SLOT_INTERVAL, TAIPEI, occupied_appointments, service_duration, services_in_shop,
     validate_bookable_window,
 )
 from .managers import AppointmentQuerySet, REVENUE_STATUS
@@ -18,6 +18,54 @@ from .models import Appointment, Customer, Provider, ProviderShift, ServiceItem,
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
+
+
+class CalendarBusyBlock(NamedTuple):
+    provider_id: int
+    provider_name: str
+    start_time: datetime
+    end_time: datetime
+
+
+def build_calendar_busy_blocks(appointments: AppointmentQuerySet, start: date, end: date) -> list[CalendarBusyBlock]:
+    range_start = datetime.combine(start, time.min, TAIPEI)
+    range_end = datetime.combine(end + timedelta(days=1), time.min, TAIPEI)
+    rows = appointments.filter(
+        status__in=OCCUPIED_STATUSES, start_time__lt=range_end, end_time__gt=range_start,
+    ).order_by('provider_id', 'start_time').values_list('provider_id', 'provider__name', 'start_time', 'end_time')
+
+    minutes_per_slot = SLOT_INTERVAL // timedelta(minutes=1)
+    merged: list[CalendarBusyBlock] = []
+    for provider_id, provider_name, starts_at, ends_at in rows.iterator():
+        starts_at = max(range_start, starts_at.astimezone(TAIPEI))
+        ends_at = min(range_end, ends_at.astimezone(TAIPEI))
+        if starts_at >= ends_at:
+            continue
+        block_start = starts_at.replace(
+            minute=starts_at.minute // minutes_per_slot * minutes_per_slot, second=0, microsecond=0,
+        )
+        block_end = ends_at.replace(
+            minute=ends_at.minute // minutes_per_slot * minutes_per_slot, second=0, microsecond=0,
+        )
+        if ends_at > block_end:
+            block_end += SLOT_INTERVAL
+
+        if merged and provider_id == merged[-1].provider_id and block_start <= merged[-1].end_time:
+            previous = merged[-1]
+            merged[-1] = CalendarBusyBlock(
+                provider_id, provider_name, previous.start_time, max(previous.end_time, block_end),
+            )
+        else:
+            merged.append(CalendarBusyBlock(provider_id, provider_name, block_start, block_end))
+
+    blocks = []
+    for provider_id, provider_name, block_start, block_end in merged:
+        while block_start < block_end:
+            next_day = datetime.combine(block_start.date() + timedelta(days=1), time.min, TAIPEI)
+            segment_end = min(next_day, block_end)
+            blocks.append(CalendarBusyBlock(provider_id, provider_name, block_start, segment_end))
+            block_start = segment_end
+    return blocks
 
 
 @transaction.atomic

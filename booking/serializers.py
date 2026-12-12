@@ -7,13 +7,14 @@ from django.shortcuts import get_object_or_404
 from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
-from .availability import breaks_within_shift, parse_break_times
+from accounts.models import UserRole
+from .availability import TAIPEI, breaks_within_shift, parse_break_times
 from .managers import parse_taipei_date_bound
 from .models import (
     Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
     DesignPriceItem, Provider, ProviderShift, ServiceItem, ServiceRecord,
 )
-from .services import create_booking, update_booking, update_appointment_record
+from .services import CalendarBusyBlock, create_booking, update_booking, update_appointment_record
 
 
 def _write_appointment(write: Callable[..., Appointment], *args, **kwargs) -> Appointment:
@@ -139,11 +140,54 @@ class AdminCalendarAppointmentSerializer(serializers.ModelSerializer):
             'addons', 'final_price', 'payment_method'
         ]
 
+
+class StaffCalendarAppointmentSerializer(AdminCalendarAppointmentSerializer):
+    kind = serializers.ReadOnlyField(default='appointment')
+    provider_id = serializers.IntegerField(read_only=True)
+    can_edit = serializers.ReadOnlyField(default=True)
+
+    class Meta(AdminCalendarAppointmentSerializer.Meta):
+        fields = [*AdminCalendarAppointmentSerializer.Meta.fields, 'kind', 'provider_id', 'can_edit']
+
+
+class StaffCalendarBusySerializer(serializers.Serializer):
+    kind = serializers.ReadOnlyField(default='busy')
+    event_key = serializers.SerializerMethodField()
+    provider_id = serializers.IntegerField(read_only=True)
+    provider_name = serializers.CharField(read_only=True)
+    start_time = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+    end_time = serializers.DateTimeField(read_only=True, default_timezone=TAIPEI)
+    can_edit = serializers.ReadOnlyField(default=False)
+    final_price = serializers.ReadOnlyField(default=None)
+    payment_method = serializers.ReadOnlyField(default=None)
+    memo = serializers.ReadOnlyField(default=None)
+    customer = serializers.ReadOnlyField(default=None)
+    services = serializers.ReadOnlyField(default=list)
+    addons = serializers.ReadOnlyField(default=list)
+
+    def get_event_key(self, block: CalendarBusyBlock) -> str:
+        return f'busy:{block.provider_id}:{block.start_time.isoformat()}'
+
+
 class AdminProviderOptionSerializer(serializers.ModelSerializer):
     """管理後台下拉選單/複選框專用：極輕量美甲師資訊"""
     class Meta:
         model = Provider
         fields = ['id', 'name']
+
+
+class CalendarProviderOptionSerializer(AdminProviderOptionSerializer):
+    is_manager = serializers.SerializerMethodField()
+
+    class Meta(AdminProviderOptionSerializer.Meta):
+        fields = [*AdminProviderOptionSerializer.Meta.fields, 'is_manager']
+
+    def get_is_manager(self, provider: Provider) -> bool:
+        profile = getattr(provider, 'user_profile', None)
+        if profile is not None and profile.shop_id == provider.shop_id:
+            return profile.role == UserRole.MANAGER
+        return provider.is_manager
+
 
 MAX_SERVICE_SORT_ORDER = 2147483647
 

@@ -60,10 +60,16 @@ class AppointmentQuerySet(models.QuerySet):
     def in_date_range(self, start: Optional[date] = None, end: Optional[date] = None) -> 'AppointmentQuerySet':
         return self.filter(_date_window(start, end))
 
-    def for_calendar(self, start: date, end: date) -> 'AppointmentQuerySet':
+    def for_calendar(self, start: date, end: date, *, shop_id: Optional[int] = None) -> 'AppointmentQuerySet':
+        items = ('services', 'addons')
+        if shop_id is not None:
+            from .models import ServiceItem
+
+            shop_items = ServiceItem.objects.filter(shop_id=shop_id)
+            items = (Prefetch('services', queryset=shop_items), Prefetch('addons', queryset=shop_items))
         return self.in_date_range(start, end).select_related(
             'customer', 'provider',
-        ).prefetch_related('services', 'addons').order_by('start_time')
+        ).prefetch_related(*items).order_by('start_time')
 
     def for_export(self, start: date, end: date, *, shop_id: int) -> 'AppointmentQuerySet':
         from .models import AppointmentDesignItem, ServiceItem
