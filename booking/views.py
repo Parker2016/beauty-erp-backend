@@ -9,6 +9,8 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import IntegerField
+from rest_framework.utils.urls import remove_query_param, replace_query_param
+from django.core.paginator import InvalidPage, Paginator
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
@@ -30,6 +32,7 @@ from .serializers import (
     AdminServiceItemSerializer, 
     AdminProviderOptionSerializer, 
     AdminAppointmentWithRecordSerializer,
+    AppointmentRecordQuerySerializer,
     ProviderServiceItemSerializer, ServiceReorderItemSerializer, ServiceReorderSerializer,
     DesignPriceItemSerializer, AppointmentDesignQuoteSerializer
 )
@@ -404,18 +407,66 @@ class AdminAppointmentRecordViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     業主後台專用：預約單與一對一美甲紀錄 (CRUD)
     """
     serializer_class = AdminAppointmentWithRecordSerializer
-    staff_actions = {'list', 'retrieve'}
+    staff_actions = {'list', 'retrieve', 'paginated'}
 
     def get_permissions(self):
         if self.action in {'update', 'partial_update'}:
             return [CanEditAppointmentWithRecord()]
         return super().get_permissions()
 
-    def get_queryset(self):
-        return self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')\
-            .select_related('customer', 'provider')\
-            .prefetch_related('services', 'addons', 'record')\
-            .order_by('-id')
+    def get_queryset(self) -> AppointmentQuerySet:
+        queryset = self.for_current_shop(Appointment.objects.all(), provider_field='provider_id')\
+            .prefetch_related('services', 'addons').order_by('-id')
+        if self.action == 'paginated':
+            return queryset.select_related('customer', 'provider', 'record')
+        return queryset.select_related('customer', 'provider').prefetch_related('record')
+
+    @action(detail=False, methods=['get'], url_path='paginated')
+    def paginated(self, request: Request) -> Response:
+        query = AppointmentRecordQuerySerializer(data=request.query_params.dict())
+        duplicates = {
+            field: ['參數不可重複。'] for field in query.fields
+            if len(request.query_params.getlist(field)) > 1
+        }
+        if duplicates:
+            raise ValidationError(duplicates)
+        query.is_valid(raise_exception=True)
+        params = query.validated_data
+
+        queryset = self.get_queryset().filter(provider__shop_id=request.user.profile.shop_id)
+        queryset = queryset.in_date_range(params.get('start_date'), params.get('end_date'))
+        provider_id = params.get('provider_id', 'all')
+        if provider_id != 'all':
+            # 超過 BigAutoField 範圍的正整數也視為查無此人員。
+            if len(provider_id) > 19 or int(provider_id) > 2**63 - 1:
+                queryset = queryset.none()
+            else:
+                queryset = queryset.filter(provider_id=provider_id)
+        if 'status' in params:
+            queryset = queryset.filter(status=params['status'])
+
+        paginator = Paginator(queryset, params['page_size'])
+        try:
+            page = paginator.page(params['page'])
+        except InvalidPage:
+            return Response({
+                'code': 'page_out_of_range', 'detail': '指定頁碼超出範圍。',
+                'count': paginator.count, 'total_pages': paginator.num_pages,
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        url = request.build_absolute_uri()
+        next_url = replace_query_param(url, 'page', page.next_page_number()) if page.has_next() else None
+        previous_url = None
+        if page.has_previous():
+            previous_page = page.previous_page_number()
+            previous_url = remove_query_param(url, 'page') if previous_page == 1 else replace_query_param(
+                url, 'page', previous_page,
+            )
+        return Response({
+            'count': paginator.count, 'page': page.number, 'page_size': paginator.per_page,
+            'total_pages': paginator.num_pages, 'next': next_url, 'previous': previous_url,
+            'results': self.get_serializer(page.object_list, many=True).data,
+        })
 
     def perform_create(self, serializer):
         serializer.save(shop_id=self.request.user.profile.shop_id)

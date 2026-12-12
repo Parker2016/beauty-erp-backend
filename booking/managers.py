@@ -23,17 +23,23 @@ def month_dates(day: date) -> tuple[date, date]:
     return day.replace(day=1), day.replace(day=monthrange(day.year, day.month)[1])
 
 
-def parse_dashboard_date_range(start_date: Optional[str], end_date: Optional[str]) -> tuple[date, date]:
-    if not start_date or not end_date:
-        raise ValueError('請提供 start_date 與 end_date')
+def parse_taipei_date_bound(value: str, *, is_end: bool = False) -> date:
     try:
-        if not DATE_FORMAT.fullmatch(start_date) or not DATE_FORMAT.fullmatch(end_date):
+        if not DATE_FORMAT.fullmatch(value):
             raise ValueError
-        start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
-        if start == date.min or end == date.max:
+        day = date.fromisoformat(value)
+        if day == (date.max if is_end else date.min):
             raise ValueError
     except ValueError as error:
         raise ValueError('日期格式錯誤，請使用 YYYY-MM-DD。') from error
+    return day
+
+
+def parse_dashboard_date_range(start_date: Optional[str], end_date: Optional[str]) -> tuple[date, date]:
+    if not start_date or not end_date:
+        raise ValueError('請提供 start_date 與 end_date')
+    start = parse_taipei_date_bound(start_date)
+    end = parse_taipei_date_bound(end_date, is_end=True)
     if end < start:
         raise ValueError('結束日期不可早於開始日期。')
     if (end - start).days + 1 > MAX_CALENDAR_DAYS:
@@ -41,15 +47,17 @@ def parse_dashboard_date_range(start_date: Optional[str], end_date: Optional[str
     return start, end
 
 
-def _date_window(start: date, end: date) -> Q:
-    return Q(
-        start_time__gte=datetime.combine(start, time.min, TAIPEI),
-        start_time__lt=datetime.combine(end + timedelta(days=1), time.min, TAIPEI),
-    )
+def _date_window(start: Optional[date], end: Optional[date]) -> Q:
+    bounds = {}
+    if start is not None:
+        bounds['start_time__gte'] = datetime.combine(start, time.min, TAIPEI)
+    if end is not None:
+        bounds['start_time__lt'] = datetime.combine(end + timedelta(days=1), time.min, TAIPEI)
+    return Q(**bounds)
 
 
 class AppointmentQuerySet(models.QuerySet):
-    def in_date_range(self, start: date, end: date) -> 'AppointmentQuerySet':
+    def in_date_range(self, start: Optional[date] = None, end: Optional[date] = None) -> 'AppointmentQuerySet':
         return self.filter(_date_window(start, end))
 
     def for_calendar(self, start: date, end: date) -> 'AppointmentQuerySet':
