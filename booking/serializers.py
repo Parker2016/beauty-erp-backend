@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Callable
 
 from django.core.exceptions import ValidationError
@@ -7,6 +8,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import NotFound
 
 from .availability import breaks_within_shift, parse_break_times
+from .managers import parse_taipei_date_bound
 from .models import (
     Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
     DesignPriceItem, Provider, ProviderShift, ServiceItem, ServiceRecord,
@@ -235,6 +237,49 @@ class ServiceReorderSerializer(serializers.Serializer):
         if len({item['id'] for item in items}) != len(items):
             raise serializers.ValidationError('服務項目 ID 不可重複。')
         return items
+
+
+class AppointmentRecordQuerySerializer(serializers.Serializer):
+    positive_integer = r'0*[1-9][0-9]*'
+    provider_id = serializers.RegexField(
+        rf'\A(?:all|{positive_integer})\Z', required=False, trim_whitespace=False,
+    )
+    status = serializers.ChoiceField(choices=Appointment.STATUS_CHOICES, required=False)
+    start_date = serializers.CharField(required=False, trim_whitespace=False)
+    end_date = serializers.CharField(required=False, trim_whitespace=False)
+    page = serializers.RegexField(rf'\A{positive_integer}\Z', default='1', trim_whitespace=False)
+    page_size = serializers.RegexField(rf'\A{positive_integer}\Z', default='20', trim_whitespace=False)
+
+    def validate_provider_id(self, value: str) -> str:
+        return value.lstrip('0')
+
+    def validate_page(self, value: str) -> str:
+        return value.lstrip('0')
+
+    @staticmethod
+    def _validate_date(value: str, *, is_end: bool = False) -> date:
+        try:
+            return parse_taipei_date_bound(value, is_end=is_end)
+        except ValueError as error:
+            raise serializers.ValidationError(str(error)) from error
+
+    def validate_start_date(self, value: str) -> date:
+        return self._validate_date(value)
+
+    def validate_end_date(self, value: str) -> date:
+        return self._validate_date(value, is_end=True)
+
+    def validate_page_size(self, value: str) -> int:
+        digits = value.lstrip('0')
+        if len(digits) > 3 or int(digits) > 100:
+            raise serializers.ValidationError('每頁筆數須介於 1 到 100。')
+        return int(digits)
+
+    def validate(self, attrs: dict) -> dict:
+        start, end = attrs.get('start_date'), attrs.get('end_date')
+        if start is not None and end is not None and start > end:
+            raise serializers.ValidationError({'end_date': '結束日期不可早於開始日期。'})
+        return attrs
 
 
 class AdminServiceRecordSerializer(serializers.ModelSerializer):
