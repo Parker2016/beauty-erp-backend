@@ -17,7 +17,7 @@ from .models import (
     DesignPriceItem, Provider, ProviderShift, ReplyTemplate, ScheduleBlock, ServiceItem, ServiceRecord,
 )
 from .reply_templates import REPLY_TEMPLATE_VARIABLE_PATTERN
-from .services import CalendarBusyBlock, create_booking, update_booking, update_appointment_record
+from .services import BOOKING_NOTICE_LIMITS, CalendarBusyBlock, create_booking, update_booking, update_appointment_record
 
 
 def _write_appointment(write: Callable[..., Appointment], *args, **kwargs) -> Appointment:
@@ -99,7 +99,7 @@ class AppointmentCreateSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'status', 'final_price']
 
     def create(self, validated_data):
-        return _write_appointment(create_booking, validated_data)
+        return _write_appointment(create_booking, validated_data, expected_shop_id=self.context.get('expected_shop_id'))
 
     def update(self, instance, validated_data):
         return _write_appointment(
@@ -476,6 +476,97 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             staff_provider_id=profile.provider_id if self.context.get('staff_edit') else None,
             partial_record=self.partial,
         )
+
+
+class BookingNoticeObjectSerializer(serializers.Serializer):
+    def to_internal_value(self, data: object) -> dict:
+        if isinstance(data, Mapping):
+            unknown = data.keys() - self.fields.keys()
+            if unknown:
+                raise serializers.ValidationError({field: ['此欄位不可寫入。'] for field in sorted(unknown)})
+        return super().to_internal_value(data)
+
+
+class BookingNoticeTextField(serializers.CharField):
+    default_error_messages = {
+        'invalid': '請輸入文字。',
+        'blank': '請輸入文字。',
+        'single_line': '標題只能有一行。',
+        'max_length': '此欄位最多 {max_length} 字。',
+    }
+
+    def __init__(self, *, single_line: bool = False, **kwargs) -> None:
+        self.single_line = single_line
+        limit = BOOKING_NOTICE_LIMITS['max_title_length' if single_line else 'max_length']
+        super().__init__(trim_whitespace=False, max_length=limit, **kwargs)
+
+    def to_internal_value(self, data: object) -> str:
+        if not isinstance(data, str):
+            self.fail('invalid')
+        text = data.replace('\r\n', '\n').replace('\r', '\n')
+        if not text.strip():
+            self.fail('blank')
+        if self.single_line and text.splitlines() != [text]:
+            self.fail('single_line')
+        return text
+
+
+class BookingNoticeSegmentSerializer(BookingNoticeObjectSerializer):
+    text = BookingNoticeTextField()
+    style = serializers.ChoiceField(
+        choices=('strong', 'alert', 'underline', 'warning', 'muted', 'muted_strong'), required=False,
+    )
+
+
+class BookingNoticeBlockSerializer(BookingNoticeObjectSerializer):
+    type = serializers.ChoiceField(choices=('paragraph', 'list', 'callout'))
+    segments = BookingNoticeSegmentSerializer(many=True, allow_empty=False, required=False)
+    items = serializers.ListField(
+        child=BookingNoticeSegmentSerializer(many=True, allow_empty=False),
+        allow_empty=False, max_length=BOOKING_NOTICE_LIMITS['max_list_items'], required=False,
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        required, forbidden = ('items', 'segments') if attrs['type'] == 'list' else ('segments', 'items')
+        errors = {}
+        if required not in attrs:
+            errors[required] = ['此欄位為必填。']
+        if forbidden in attrs:
+            errors[forbidden] = ['此區塊類型不支援此欄位。']
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
+
+
+class BookingNoticeSectionSerializer(BookingNoticeObjectSerializer):
+    title = BookingNoticeTextField(single_line=True)
+    tone = serializers.ChoiceField(choices=('accent', 'neutral'))
+    blocks = BookingNoticeBlockSerializer(
+        many=True, allow_empty=False, max_length=BOOKING_NOTICE_LIMITS['max_blocks'],
+    )
+
+
+class BookingNoticeContentSerializer(BookingNoticeObjectSerializer):
+    title = BookingNoticeTextField(single_line=True)
+    sections = BookingNoticeSectionSerializer(
+        many=True, allow_empty=False, max_length=BOOKING_NOTICE_LIMITS['max_sections'],
+    )
+
+
+class BookingNoticeWriteSerializer(BookingNoticeObjectSerializer):
+    content = BookingNoticeContentSerializer()
+
+    def validate_content(self, content: dict) -> dict:
+        length = len(content['title'])
+        for section in content['sections']:
+            length += len(section['title'])
+            for block in section['blocks']:
+                items = block['items'] if block['type'] == 'list' else [block['segments']]
+                length += sum(len(segment['text']) for segments in items for segment in segments)
+        limit = BOOKING_NOTICE_LIMITS['max_length']
+        if length > limit:
+            raise serializers.ValidationError(f'注意事項最多 {limit} 字。')
+        return content
 
 
 class ReplyTemplateWriteSerializer(serializers.Serializer):

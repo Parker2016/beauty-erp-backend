@@ -152,3 +152,45 @@ class BookingMigrationTests(SimpleTestCase):
         self.assertIsNone(template.updated_by_id)
         apps.get_model('booking', 'Shop').objects.using(self.db_alias).filter(pk=shop.pk).delete()
         self.assertEqual(list(templates.values_list('shop_id', flat=True)), [other_shop.pk])
+
+    def test_0020_adds_booking_notices_and_preserves_existing_booking_data(self):
+        apps = self.migrate('0019_reply_template')
+        shops = apps.get_model('booking', 'Shop').objects.using(self.db_alias)
+        shop = shops.create(name='Historical shop')
+        other_shop = shops.create(name='Other shop')
+        editor = apps.get_model('auth', 'User').objects.using(self.db_alias).create(username='Editor')
+        provider = apps.get_model('booking', 'Provider').objects.using(self.db_alias).create(shop=shop, name='Stylist')
+        customer = apps.get_model('booking', 'Customer').objects.using(self.db_alias).create(shop=shop, name='Guest')
+        appointment = apps.get_model('booking', 'Appointment').objects.using(self.db_alias).create(
+            shop=shop, provider=provider, customer=customer, status='CONFIRMED', final_price=1200,
+            start_time=parse_datetime('2030-02-15T10:00:00+08:00'), end_time=parse_datetime('2030-02-15T11:00:00+08:00'),
+        )
+        template = apps.get_model('booking', 'ReplyTemplate').objects.using(self.db_alias).create(
+            shop=shop, template_key='appointment_confirmation', content='Existing template', updated_by=editor,
+        )
+
+        apps = self.migrate('0020_booking_notice')
+        notices = apps.get_model('booking', 'BookingNotice').objects.using(self.db_alias)
+        self.assertFalse(notices.exists())
+        shops = apps.get_model('booking', 'Shop').objects.using(self.db_alias)
+        self.assertEqual(list(shops.order_by('pk').values_list('pk', 'name')),
+                         [(shop.pk, 'Historical shop'), (other_shop.pk, 'Other shop')])
+        preserved_appointment = apps.get_model('booking', 'Appointment').objects.using(self.db_alias).get(pk=appointment.pk)
+        self.assertEqual((preserved_appointment.shop_id, preserved_appointment.final_price), (shop.pk, 1200))
+        preserved_template = apps.get_model('booking', 'ReplyTemplate').objects.using(self.db_alias).get(pk=template.pk)
+        self.assertEqual((preserved_template.shop_id, preserved_template.content, preserved_template.updated_by_id),
+                         (shop.pk, 'Existing template', editor.pk))
+
+        content = {'title': '注意事項', 'sections': []}
+        notice = notices.create(shop_id=shop.pk, content=content, updated_by_id=editor.pk)
+        self.assertEqual(notices.get(pk=notice.pk).content, content)
+        self.assertIsNotNone(notice.updated_at)
+        notices.create(shop_id=other_shop.pk, content=content)
+        with self.assertRaises(IntegrityError), transaction.atomic(using=self.db_alias):
+            notices.create(shop_id=shop.pk, content=content)
+
+        apps.get_model('auth', 'User').objects.using(self.db_alias).filter(pk=editor.pk).delete()
+        notice.refresh_from_db()
+        self.assertIsNone(notice.updated_by_id)
+        shops.filter(pk=other_shop.pk).delete()
+        self.assertEqual(list(notices.values_list('shop_id', flat=True)), [shop.pk])

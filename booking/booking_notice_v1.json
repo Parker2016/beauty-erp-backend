@@ -1,0 +1,104 @@
+{
+  "title": "〻 美甲掏耳 預約注意事項",
+  "sections": [
+    {
+      "title": "晚間加班時段說明",
+      "tone": "accent",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "segments": [
+            { "text": "19:00 後為加班時段", "style": "strong" },
+            { "text": "， 將酌收加班服務費：" }
+          ]
+        },
+        {
+          "type": "list",
+          "items": [
+            [
+              { "text": "預約 " },
+              { "text": "19:30", "style": "strong" },
+              { "text": "｜+$100" }
+            ],
+            [
+              { "text": "預約 " },
+              { "text": "20:00", "style": "strong" },
+              { "text": "｜+$200" }
+            ]
+          ]
+        },
+        {
+          "type": "callout",
+          "segments": [
+            { "text": "★ 預約 19:00 的女孩請務必準時，若因遲到延誤至施作時間， 會視同 19:30 時段加收 $100 唷" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "預約變更相關",
+      "tone": "accent",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "segments": [
+            { "text": "除了特定時段，其餘 " },
+            { "text": "不收定金", "style": "strong" },
+            { "text": "～\n也因為時段都是為妳保留的寶貴空檔：" }
+          ]
+        },
+        {
+          "type": "list",
+          "items": [
+            [
+              { "text": "當日改時間／無故取消／超時未到", "style": "alert" },
+              { "text": "\n➔ 需支付空檔費 ", "style": "muted" },
+              { "text": "$1000／項目", "style": "muted_strong" }
+            ],
+            [
+              { "text": "若需更改時間，請 " },
+              { "text": "提前 2–3 天", "style": "underline" },
+              { "text": " 告知" }
+            ],
+            [
+              { "text": "當日預約保留 " },
+              { "text": "10 分鐘", "style": "strong" },
+              { "text": "，超過就會取消唷！" }
+            ],
+            [
+              { "text": "無故放鳥、連續取消兩次者，不再提供預約服務", "style": "warning" }
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "title": "攜伴小提醒",
+      "tone": "neutral",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "segments": [
+            { "text": "工作室可以攜伴，但 " },
+            { "text": "最多 1 位", "style": "strong" },
+            { "text": "。\n以不要影響我們施作為主 ♡\n也請提前跟我說一下～" }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "攜帶外食",
+      "tone": "neutral",
+      "blocks": [
+        {
+          "type": "paragraph",
+          "segments": [
+            { "text": "工作室可以帶飲料來喝‎ 𐩢𐩺\n食物部分儘量以 " },
+            { "text": "輕便／味道清淡", "style": "strong" },
+            { "text": " 為主。\n食用完的飲料與食物垃圾也請自行隨手帶走呦！" }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -2,9 +2,9 @@ from django.urls import path, include
 from rest_framework.routers import APIRootView, DefaultRouter
 from accounts.permissions import IsShopManager
 from .views import (
-    AdminAppointmentRecordViewSet, AdminServiceItemViewSet, AppointmentDesignQuoteViewSet,
+    AdminAppointmentRecordViewSet, AdminBookingNoticeView, AdminServiceItemViewSet, AppointmentDesignQuoteViewSet,
     AppointmentViewSet, DesignPriceItemViewSet, MerchantAdminViewSet, ProviderShiftViewSet,
-    ProviderViewSet, ReplyTemplateViewSet, ScheduleBlockViewSet,
+    ProviderViewSet, PublicBookingNoticeView, ReplyTemplateViewSet, ScheduleBlockViewSet,
 )
 
 class BookingAPIRootView(APIRootView):
@@ -26,6 +26,8 @@ router.register(r'admin/services', AdminServiceItemViewSet, basename='admin-serv
 router.register(r'admin/design-prices', DesignPriceItemViewSet, basename='admin-design-prices')
 
 urlpatterns = [
+    path('public/shops/<int:shop_id>/booking-notice/', PublicBookingNoticeView.as_view(), name='public-booking-notice'),
+    path('admin/booking-notice/', AdminBookingNoticeView.as_view(), name='admin-booking-notice'),
     path('admin/reply-templates/', ReplyTemplateViewSet.as_view({'get': 'list'}), name='reply-template-list'),
     path(
         'admin/reply-templates/<str:template_key>/',

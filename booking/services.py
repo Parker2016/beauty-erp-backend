@@ -1,5 +1,7 @@
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain
+import json
+from pathlib import Path
 from typing import Callable, Iterable, NamedTuple, Optional, Sequence
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -15,11 +17,56 @@ from .availability import (
     service_duration, services_in_shop, validate_bookable_window,
 )
 from .managers import AppointmentQuerySet, REVENUE_STATUS
-from .models import Appointment, Customer, Provider, ProviderShift, ReplyTemplate, ScheduleBlock, ServiceItem, ServiceRecord
+from .models import (
+    Appointment, BookingNotice, Customer, Provider, ProviderShift, ReplyTemplate, ScheduleBlock, ServiceItem,
+    ServiceRecord, Shop,
+)
 from .reply_templates import REPLY_TEMPLATE_DEFINITIONS
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
+DEFAULT_BOOKING_NOTICE = json.loads(Path(__file__).with_name('booking_notice_v1.json').read_text(encoding='utf-8'))
+BOOKING_NOTICE_LIMITS = {
+    'max_length': 2000,
+    'max_title_length': 40,
+    'max_sections': 6,
+    'max_blocks': 8,
+    'max_list_items': 8,
+}
+
+
+def get_public_booking_notice(shop_id: int) -> Optional[dict]:
+    shop = Shop.objects.select_related('booking_notice').filter(pk=shop_id).first()
+    if shop is None:
+        return None
+    notice = getattr(shop, 'booking_notice', None)
+    return notice.content if notice is not None else DEFAULT_BOOKING_NOTICE
+
+
+def booking_notice_state(notice: Optional[BookingNotice]) -> dict[str, object]:
+    return {
+        'content': notice.content if notice is not None else DEFAULT_BOOKING_NOTICE,
+        'default_content': DEFAULT_BOOKING_NOTICE,
+        'is_customized': notice is not None,
+        'updated_at': notice.updated_at if notice is not None else None,
+        'limits': BOOKING_NOTICE_LIMITS,
+    }
+
+
+@transaction.atomic
+def save_booking_notice(shop_id: int, content: dict, *, updated_by_id: int) -> BookingNotice:
+    # Lock the shop so first saves and resets also serialize when no notice row exists.
+    get_object_or_404(Shop.objects.select_for_update(), pk=shop_id)
+    notice, _ = BookingNotice.objects.update_or_create(
+        shop_id=shop_id, defaults={'content': content, 'updated_by_id': updated_by_id},
+    )
+    return notice
+
+
+@transaction.atomic
+def reset_booking_notice(shop_id: int) -> None:
+    get_object_or_404(Shop.objects.select_for_update(), pk=shop_id)
+    BookingNotice.objects.filter(shop_id=shop_id).delete()
 
 
 def list_reply_templates(shop_id: int) -> list[dict[str, object]]:
@@ -507,9 +554,11 @@ def _set_items(appointment: Appointment, items: dict) -> None:
 
 
 @transaction.atomic
-def create_booking(data: dict) -> Appointment:
-    provider = _lock_providers(data['provider_id']).get(data['provider_id'])
+def create_booking(data: dict, *, expected_shop_id: Optional[int] = None) -> Appointment:
+    provider = _lock_providers(data['provider_id'], shop_id=expected_shop_id).get(data['provider_id'])
     if provider is None:
+        if expected_shop_id is not None:
+            raise ValidationError({'provider_id': '指定店家沒有此美甲師。'})
         raise ValidationError({'provider_id': '傳入的美甲師 ID 不存在。'})
     items = _booking_items(data, provider.shop_id, protect_shop=False)
     services = items['services']
