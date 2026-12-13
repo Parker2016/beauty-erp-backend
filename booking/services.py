@@ -15,10 +15,32 @@ from .availability import (
     service_duration, services_in_shop, validate_bookable_window,
 )
 from .managers import AppointmentQuerySet, REVENUE_STATUS
-from .models import Appointment, Customer, Provider, ProviderShift, ScheduleBlock, ServiceItem, ServiceRecord
+from .models import Appointment, Customer, Provider, ProviderShift, ReplyTemplate, ScheduleBlock, ServiceItem, ServiceRecord
+from .reply_templates import REPLY_TEMPLATE_DEFINITIONS
 
 
 SLOT_CONFLICT_MESSAGE = '手腳太慢啦！這個時段剛剛被其他人預約了。'
+
+
+def list_reply_templates(shop_id: int) -> list[dict[str, object]]:
+    customized = {
+        template.template_key: template
+        for template in ReplyTemplate.objects.filter(shop_id=shop_id, template_key__in=REPLY_TEMPLATE_DEFINITIONS)
+    }
+    templates = []
+    for key, definition in REPLY_TEMPLATE_DEFINITIONS.items():
+        template = customized.get(key)
+        templates.append({
+            'template_key': key,
+            'label': definition.label,
+            'content': template.content if template else definition.default_content,
+            'default_content': definition.default_content,
+            'is_customized': template is not None,
+            'updated_at': template.updated_at if template else None,
+            'max_length': ReplyTemplate.CONTENT_MAX_LENGTH,
+            'variables': definition.variables,
+        })
+    return templates
 
 
 class CalendarBusyBlock(NamedTuple):

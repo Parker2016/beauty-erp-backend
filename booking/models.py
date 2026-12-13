@@ -211,6 +211,31 @@ class ScheduleBlock(models.Model):
         return self.title
 
 
+class ReplyTemplate(models.Model):
+    """店家自訂的預約回覆範本。"""
+
+    CONTENT_MAX_LENGTH = 2000
+
+    shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='reply_templates', verbose_name="店家")
+    template_key = models.CharField(max_length=64, verbose_name="範本代碼")
+    content = models.TextField(max_length=CONTENT_MAX_LENGTH, verbose_name="範本文案")
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='updated_reply_templates', verbose_name="最後編輯者",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "回覆範本"
+        verbose_name_plural = "回覆範本"
+        constraints = [
+            models.UniqueConstraint(fields=['shop', 'template_key'], name='unique_reply_template_per_shop'),
+        ]
+
+    def __str__(self):
+        return self.template_key
+
+
 class ServiceRecord(models.Model):
     """施作紀錄與材料追蹤"""
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='service_records', verbose_name="店家")

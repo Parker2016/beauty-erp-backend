@@ -14,8 +14,9 @@ from .availability import TAIPEI, breaks_within_shift, parse_break_times
 from .managers import parse_taipei_date_bound
 from .models import (
     Appointment, AppointmentDesignItem, AppointmentDesignQuote, Customer,
-    DesignPriceItem, Provider, ProviderShift, ScheduleBlock, ServiceItem, ServiceRecord,
+    DesignPriceItem, Provider, ProviderShift, ReplyTemplate, ScheduleBlock, ServiceItem, ServiceRecord,
 )
+from .reply_templates import REPLY_TEMPLATE_VARIABLE_PATTERN
 from .services import CalendarBusyBlock, create_booking, update_booking, update_appointment_record
 
 
@@ -475,6 +476,55 @@ class AdminAppointmentWithRecordSerializer(serializers.ModelSerializer):
             staff_provider_id=profile.provider_id if self.context.get('staff_edit') else None,
             partial_record=self.partial,
         )
+
+
+class ReplyTemplateWriteSerializer(serializers.Serializer):
+    content = serializers.CharField(
+        max_length=ReplyTemplate.CONTENT_MAX_LENGTH, trim_whitespace=False,
+        error_messages={'blank': '請輸入範本文案。', 'max_length': '範本文案最多 {max_length} 字。'},
+    )
+
+    def to_internal_value(self, data: object) -> dict[str, str]:
+        if not isinstance(data, Mapping):
+            return super().to_internal_value(data)
+
+        errors = {field: ['此欄位不可寫入。'] for field in sorted(data.keys() - self.fields.keys())}
+        if 'content' in data and not isinstance(data['content'], str):
+            errors['content'] = ['請輸入文字。']
+        if errors:
+            raise serializers.ValidationError(errors)
+        if 'content' in data:
+            data = {'content': data['content'].replace('\r\n', '\n').replace('\r', '\n')}
+        return super().to_internal_value(data)
+
+    def validate_content(self, content: str) -> str:
+        if not content.strip():
+            raise serializers.ValidationError('請輸入範本文案。')
+
+        variables = self.context['variables']
+        unknown = sorted(set(REPLY_TEMPLATE_VARIABLE_PATTERN.findall(content)) - variables.keys())
+        if unknown:
+            tokens = '、'.join('{{' + name + '}}' for name in unknown)
+            raise serializers.ValidationError(f'不支援的變數：{tokens}。')
+        return content
+
+
+class ReplyTemplateStateSerializer(serializers.Serializer):
+    template_key = serializers.CharField()
+    content = serializers.CharField()
+    is_customized = serializers.BooleanField(default=True)
+    updated_at = serializers.DateTimeField(allow_null=True)
+
+
+class ReplyTemplateListItemSerializer(ReplyTemplateStateSerializer):
+    label = serializers.CharField()
+    default_content = serializers.CharField()
+    max_length = serializers.IntegerField()
+    variables = serializers.DictField(child=serializers.CharField())
+
+
+class ReplyTemplateUpdateResultSerializer(ReplyTemplateStateSerializer):
+    shop_id = serializers.IntegerField()
 
 
 # ==========================================

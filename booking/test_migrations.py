@@ -116,3 +116,39 @@ class BookingMigrationTests(SimpleTestCase):
         indexes = {tuple(index['columns']) for index in constraints.values() if index['index']}
         self.assertIn(('shop_id', 'provider_id', 'start_time'), indexes)
         self.assertIn(('shop_id', 'start_time'), indexes)
+
+    def test_0019_adds_reply_templates_without_changing_existing_shops_or_schedule_blocks(self):
+        apps = self.migrate('0018_schedule_block')
+        shops = apps.get_model('booking', 'Shop').objects.using(self.db_alias)
+        shop = shops.create(name='Historical shop')
+        other_shop = shops.create(name='Other shop')
+        provider = apps.get_model('booking', 'Provider').objects.using(self.db_alias).create(
+            shop=shop, name='Stylist',
+        )
+        editor = apps.get_model('auth', 'User').objects.using(self.db_alias).create(username='Editor')
+        block = apps.get_model('booking', 'ScheduleBlock').objects.using(self.db_alias).create(
+            shop=shop, provider=provider, created_by=editor, title='Existing block',
+            start_time=parse_datetime('2030-02-15T10:00:00+08:00'),
+            end_time=parse_datetime('2030-02-15T11:00:00+08:00'),
+        )
+
+        apps = self.migrate('0019_reply_template')
+        templates = apps.get_model('booking', 'ReplyTemplate').objects.using(self.db_alias)
+        self.assertFalse(templates.exists())
+        self.assertEqual(apps.get_model('booking', 'Shop').objects.using(self.db_alias).count(), 2)
+        self.assertEqual(
+            apps.get_model('booking', 'ScheduleBlock').objects.using(self.db_alias).get(pk=block.pk).title,
+            block.title,
+        )
+
+        data = {'template_key': 'appointment_confirmation', 'content': '回覆範本'}
+        template = templates.create(shop_id=shop.pk, updated_by_id=editor.pk, **data)
+        templates.create(shop_id=other_shop.pk, **data)
+        with self.assertRaises(IntegrityError), transaction.atomic(using=self.db_alias):
+            templates.create(shop_id=shop.pk, **data)
+
+        apps.get_model('auth', 'User').objects.using(self.db_alias).filter(pk=editor.pk).delete()
+        template.refresh_from_db()
+        self.assertIsNone(template.updated_by_id)
+        apps.get_model('booking', 'Shop').objects.using(self.db_alias).filter(pk=shop.pk).delete()
+        self.assertEqual(list(templates.values_list('shop_id', flat=True)), [other_shop.pk])
