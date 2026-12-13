@@ -236,6 +236,22 @@ class ReplyTemplate(models.Model):
         return self.template_key
 
 
+class BookingNotice(models.Model):
+    """店家自訂的公開預約注意事項。"""
+
+    shop = models.OneToOneField(Shop, on_delete=models.CASCADE, related_name='booking_notice', verbose_name="店家")
+    content = models.JSONField(verbose_name="注意事項")
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='updated_booking_notices', verbose_name="最後編輯者",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "預約注意事項"
+        verbose_name_plural = "預約注意事項"
+
+
 class ServiceRecord(models.Model):
     """施作紀錄與材料追蹤"""
     shop = models.ForeignKey(Shop, on_delete=models.CASCADE, related_name='service_records', verbose_name="店家")

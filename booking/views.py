@@ -12,6 +12,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import IntegerField
 from rest_framework.utils.urls import remove_query_param, replace_query_param
+from rest_framework.views import APIView
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.paginator import InvalidPage, Paginator
 from django.db import transaction
@@ -21,19 +22,21 @@ from django.utils.dateparse import parse_datetime
 from django.utils.http import content_disposition_header
 from accounts.models import UserProfile, UserRole
 from accounts.permissions import (
-    CanEditAppointmentWithRecord, IsShopManager, IsShopMember, ShopAccessMixin, check_shift_owner_fields,
+    CanEditAppointmentWithRecord, IsShopManager, IsShopMember, PublicAccess, ShopAccessMixin, check_shift_owner_fields,
 )
 from .availability import services_in_shop
 from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appointments
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
 from .models import (
-    Appointment, AppointmentDesignQuote, DesignPriceItem, Provider, ProviderShift, ReplyTemplate, ServiceItem,
+    Appointment, AppointmentDesignQuote, BookingNotice, DesignPriceItem, Provider, ProviderShift, ReplyTemplate,
+    ServiceItem,
 )
 from .reply_templates import REPLY_TEMPLATE_DEFINITIONS, ReplyTemplateDefinition
 from .services import (
-    ScheduleBlockConflict, ShiftWriteError, build_calendar_busy_blocks, build_dashboard_period,
-    calendar_schedule_blocks, delete_appointment, delete_provider_shift, delete_schedule_block, list_reply_templates,
-    reorder_service_items, save_provider_shift, save_provider_shift_batch, save_schedule_block,
+    ScheduleBlockConflict, ShiftWriteError, booking_notice_state, build_calendar_busy_blocks, build_dashboard_period,
+    calendar_schedule_blocks, delete_appointment, delete_provider_shift, delete_schedule_block, get_public_booking_notice,
+    list_reply_templates, reorder_service_items, reset_booking_notice, save_booking_notice,
+    save_provider_shift, save_provider_shift_batch, save_schedule_block,
     schedule_blocks_for_profile,
 )
 from .serializers import (
@@ -46,6 +49,7 @@ from .serializers import (
     AdminAppointmentWithRecordSerializer,
     AppointmentRecordQuerySerializer,
     ProviderServiceItemSerializer, ServiceReorderItemSerializer, ServiceReorderSerializer,
+    BookingNoticeWriteSerializer,
     ReplyTemplateListItemSerializer, ReplyTemplateUpdateResultSerializer, ReplyTemplateWriteSerializer,
     DesignPriceItemSerializer, AppointmentDesignQuoteSerializer
 )
@@ -53,6 +57,7 @@ from notifications.services.line_service import notify_new_appointment_to_group
 
 logger = logging.getLogger(__name__)
 PRIVATE_NO_STORE = {'Cache-Control': 'private, no-store'}
+MAX_SHOP_ID = 2**63 - 1
 
 class ProviderViewSet(ShopAccessMixin, viewsets.ModelViewSet):
     """
@@ -300,6 +305,15 @@ class AppointmentViewSet(ShopAccessMixin, viewsets.ModelViewSet):
         context = super().get_serializer_context()
         if self.action in {'update', 'partial_update'}:
             context['shop_id'] = self.request.user.profile.shop_id
+        if self.action == 'create' and 'shop_id' in self.request.query_params:
+            shop_ids = self.request.query_params.getlist('shop_id')
+            if len(shop_ids) != 1:
+                raise ValidationError({'shop_id': ['請只指定一間店家。']})
+            raw_id = shop_ids[0]
+            shop_id = int(raw_id) if len(raw_id) <= 19 and raw_id.isascii() and raw_id.isdecimal() else 0
+            if not 0 < shop_id <= MAX_SHOP_ID:
+                raise ValidationError({'shop_id': ['店家 ID 必須為有效的正整數。']})
+            context['expected_shop_id'] = shop_id
         return context
 
     def perform_destroy(self, instance):
@@ -727,6 +741,46 @@ class DesignPriceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
             raise
         except Exception as e:
             return Response({'error': f'批次更新失敗: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class PublicBookingNoticeView(APIView):
+    authentication_classes = ()
+    permission_classes = (PublicAccess,)
+
+    @property
+    def default_response_headers(self) -> dict:
+        return {**super().default_response_headers, 'Cache-Control': 'no-store'}
+
+    def get(self, request: Request, shop_id: int) -> Response:
+        content = get_public_booking_notice(shop_id) if 0 < shop_id <= MAX_SHOP_ID else None
+        if content is None:
+            return Response({'detail': '找不到指定的店家。', 'code': 'shop_not_found'}, status=status.HTTP_404_NOT_FOUND)
+        return Response({'content': content})
+
+
+class AdminBookingNoticeView(APIView):
+    permission_classes = (IsShopManager,)
+    parser_classes = (JSONParser,)
+
+    @property
+    def default_response_headers(self) -> dict:
+        return {**super().default_response_headers, **PRIVATE_NO_STORE}
+
+    def get(self, request: Request) -> Response:
+        notice = BookingNotice.objects.filter(shop_id=request.user.profile.shop_id).first()
+        return Response(booking_notice_state(notice))
+
+    def put(self, request: Request) -> Response:
+        serializer = BookingNoticeWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        notice = save_booking_notice(
+            request.user.profile.shop_id, serializer.validated_data['content'], updated_by_id=request.user.pk,
+        )
+        return Response(booking_notice_state(notice))
+
+    def delete(self, request: Request) -> Response:
+        reset_booking_notice(request.user.profile.shop_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class ReplyTemplateViewSet(viewsets.ViewSet):

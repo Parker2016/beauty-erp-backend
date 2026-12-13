@@ -150,6 +150,48 @@ class BookingContractTests(BookingFixtures, APITestCase):
         self.assertEqual(list(appointment.addons.all()), [self.addon])
         self.notify.assert_called_once_with(appointment)
 
+    def test_public_booking_accepts_explicit_matching_shop(self):
+        branch = Shop.objects.create(name='Another shop')
+        provider = Provider.objects.create(shop=branch, name='Branch stylist')
+        service = ServiceItem.objects.create(shop=branch, name='Branch manicure', duration_minutes=60, price=1000)
+        service.providers.add(provider)
+        ProviderShift.objects.create(provider=provider, date=date(2030, 2, 15), start_time=time(10), end_time=time(13))
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(f'/api/appointments/?shop_id={branch.pk}', {
+                **self.booking_payload(), 'provider_id': provider.pk, 'service_ids': [service.pk],
+                'addon_ids': [], 'shop_id': self.shop.pk,
+            }, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        appointment = Appointment.objects.get(pk=response.json()['id'])
+        self.assertEqual((appointment.shop_id, appointment.customer.shop_id), (branch.pk, branch.pk))
+        self.assertEqual(set(response.json()), {'id', 'start_time', 'memo', 'status', 'final_price'})
+        self.notify.assert_called_once_with(appointment)
+
+    def test_public_booking_rejects_provider_outside_requested_shop_before_writing(self):
+        other_shop = Shop.objects.create(name='Another shop')
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                f'/api/appointments/?shop_id={other_shop.pk}', self.booking_payload(), format='json',
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('provider_id', response.json())
+        self.assertFalse(Appointment.objects.exists())
+        self.assertFalse(Customer.objects.exists())
+        self.notify.assert_not_called()
+
+    def test_public_booking_rejects_invalid_or_duplicate_expected_shop_ids(self):
+        for query in ('shop_id=', 'shop_id=abc', 'shop_id=0', 'shop_id=-1', 'shop_id=1.0',
+                      f'shop_id={2**63}', f'shop_id={self.shop.pk}&shop_id={self.shop.pk}'):
+            with self.subTest(query=query):
+                response = self.client.post(f'/api/appointments/?{query}', self.booking_payload(), format='json')
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('shop_id', response.json())
+
+        self.assertFalse(Appointment.objects.exists())
+        self.assertFalse(Customer.objects.exists())
+
     def test_admin_calendar(self):
         appointment = self.make_appointment()
         self.authenticate()
