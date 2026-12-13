@@ -6,6 +6,8 @@ from typing import Optional, Union
 from rest_framework import mixins, viewsets, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.parsers import JSONParser
+from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.serializers import IntegerField
@@ -18,14 +20,19 @@ from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_datetime
 from django.utils.http import content_disposition_header
 from accounts.models import UserProfile, UserRole
-from accounts.permissions import CanEditAppointmentWithRecord, ShopAccessMixin, check_shift_owner_fields
+from accounts.permissions import (
+    CanEditAppointmentWithRecord, IsShopManager, IsShopMember, ShopAccessMixin, check_shift_owner_fields,
+)
 from .availability import services_in_shop
 from .exports import EXPORT_CONTENT_TYPES, AppointmentExportError, export_appointments
 from .managers import AppointmentQuerySet, month_dates, parse_dashboard_date_range, taipei_today
-from .models import Provider, ProviderShift, Appointment, ServiceItem, DesignPriceItem, AppointmentDesignQuote
+from .models import (
+    Appointment, AppointmentDesignQuote, DesignPriceItem, Provider, ProviderShift, ReplyTemplate, ServiceItem,
+)
+from .reply_templates import REPLY_TEMPLATE_DEFINITIONS, ReplyTemplateDefinition
 from .services import (
     ScheduleBlockConflict, ShiftWriteError, build_calendar_busy_blocks, build_dashboard_period,
-    calendar_schedule_blocks, delete_appointment, delete_provider_shift, delete_schedule_block,
+    calendar_schedule_blocks, delete_appointment, delete_provider_shift, delete_schedule_block, list_reply_templates,
     reorder_service_items, save_provider_shift, save_provider_shift_batch, save_schedule_block,
     schedule_blocks_for_profile,
 )
@@ -39,6 +46,7 @@ from .serializers import (
     AdminAppointmentWithRecordSerializer,
     AppointmentRecordQuerySerializer,
     ProviderServiceItemSerializer, ServiceReorderItemSerializer, ServiceReorderSerializer,
+    ReplyTemplateListItemSerializer, ReplyTemplateUpdateResultSerializer, ReplyTemplateWriteSerializer,
     DesignPriceItemSerializer, AppointmentDesignQuoteSerializer
 )
 from notifications.services.line_service import notify_new_appointment_to_group
@@ -719,6 +727,44 @@ class DesignPriceItemViewSet(ShopAccessMixin, viewsets.ModelViewSet):
             raise
         except Exception as e:
             return Response({'error': f'批次更新失敗: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class ReplyTemplateViewSet(viewsets.ViewSet):
+    permission_classes = (IsShopManager,)
+    parser_classes = (JSONParser,)
+
+    def get_permissions(self) -> list[BasePermission]:
+        if self.action == 'list':
+            return [IsShopMember()]
+        return super().get_permissions()
+
+    @staticmethod
+    def get_definition(template_key: str) -> ReplyTemplateDefinition:
+        definition = REPLY_TEMPLATE_DEFINITIONS.get(template_key)
+        if definition is None:
+            raise NotFound('找不到指定的回覆範本。')
+        return definition
+
+    def list(self, request: Request) -> Response:
+        shop_id = request.user.profile.shop_id
+        serializer = ReplyTemplateListItemSerializer(list_reply_templates(shop_id), many=True)
+        return Response({'shop_id': shop_id, 'templates': serializer.data}, headers=PRIVATE_NO_STORE)
+
+    def update(self, request: Request, template_key: str) -> Response:
+        definition = self.get_definition(template_key)
+        serializer = ReplyTemplateWriteSerializer(data=request.data, context={'variables': definition.variables})
+        serializer.is_valid(raise_exception=True)
+        template, _ = ReplyTemplate.objects.update_or_create(
+            shop_id=request.user.profile.shop_id,
+            template_key=template_key,
+            defaults={'content': serializer.validated_data['content'], 'updated_by': request.user},
+        )
+        return Response(ReplyTemplateUpdateResultSerializer(template).data, headers=PRIVATE_NO_STORE)
+
+    def destroy(self, request: Request, template_key: str) -> Response:
+        self.get_definition(template_key)
+        ReplyTemplate.objects.filter(shop_id=request.user.profile.shop_id, template_key=template_key).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class AppointmentDesignQuoteViewSet(ShopAccessMixin, viewsets.ViewSet):

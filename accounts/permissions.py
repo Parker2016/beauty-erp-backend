@@ -13,6 +13,14 @@ class PublicAccess(AllowAny):
     pass
 
 
+class IsShopMember(BasePermission):
+    def has_permission(self, request: Request, view) -> bool:
+        if not request.user.is_authenticated:
+            return False
+        profile = getattr(request.user, 'profile', None)
+        return profile is not None and profile.role in (UserRole.MANAGER, UserRole.STAFF)
+
+
 class IsShopStaff(BasePermission):
     def has_permission(self, request: Request, view) -> bool:
         if not request.user.is_authenticated:

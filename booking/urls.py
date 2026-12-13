@@ -1,7 +1,11 @@
 from django.urls import path, include
 from rest_framework.routers import APIRootView, DefaultRouter
 from accounts.permissions import IsShopManager
-from .views import ProviderViewSet, ProviderShiftViewSet, AppointmentViewSet, MerchantAdminViewSet, AdminServiceItemViewSet, AdminAppointmentRecordViewSet, DesignPriceItemViewSet, AppointmentDesignQuoteViewSet, ScheduleBlockViewSet
+from .views import (
+    AdminAppointmentRecordViewSet, AdminServiceItemViewSet, AppointmentDesignQuoteViewSet,
+    AppointmentViewSet, DesignPriceItemViewSet, MerchantAdminViewSet, ProviderShiftViewSet,
+    ProviderViewSet, ReplyTemplateViewSet, ScheduleBlockViewSet,
+)
 
 class BookingAPIRootView(APIRootView):
     permission_classes = (IsShopManager,)
@@ -21,8 +25,13 @@ router.register(r'admin', MerchantAdminViewSet, basename='merchant-admin')
 router.register(r'admin/services', AdminServiceItemViewSet, basename='admin-services')
 router.register(r'admin/design-prices', DesignPriceItemViewSet, basename='admin-design-prices')
 
-# 所有的 API 路徑都會自動被 router 產生
 urlpatterns = [
+    path('admin/reply-templates/', ReplyTemplateViewSet.as_view({'get': 'list'}), name='reply-template-list'),
+    path(
+        'admin/reply-templates/<str:template_key>/',
+        ReplyTemplateViewSet.as_view({'put': 'update', 'delete': 'destroy'}),
+        name='reply-template-detail',
+    ),
     path('', include(router.urls)),
     path('admin/appointments/<int:appointment_id>/quote/', 
          AppointmentDesignQuoteViewSet.as_view({
